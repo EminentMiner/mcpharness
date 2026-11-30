@@ -83,21 +83,21 @@ Family members with eligible accounts can connect separately using their own Goo
 
 Funnel started with `--bg` restores its route after a restart. Keep the same Tailscale device and hostname so the connector URL stays the same. In the Tailscale tray menu, select **Preferences → Run unattended** to let Tailscale connect before Windows sign-in. You can also run `tailscale set --unattended=true`. [Run Tailscale unattended on Windows](https://tailscale.com/docs/how-to/run-unattended)
 
-Set mcpharness to launch at Windows sign-in too. Paste this into PowerShell from the installation folder. It creates one Task Scheduler entry under your account and opens no extra ports.
+Set mcpharness to launch at Windows sign-in too. Paste this into PowerShell from the installation folder. It creates one Task Scheduler entry under your account and opens no extra ports. The server runs in the background with no console window, so it can't be stopped by closing a window by accident.
 
 ```powershell
 $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $root = (Get-Location).Path
 $entry = (Resolve-Path -LiteralPath .\src\main.ts).Path
 $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
-$action = New-ScheduledTaskAction -Execute $node -Argument ('"' + $entry + '" start') -WorkingDirectory $root
+$action = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" -Argument ('--headless "' + $node + '" "' + $entry + '" start') -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
 $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1))
 Register-ScheduledTask -TaskName 'mcpharness' -Action $action -Trigger $trigger -Principal $principal -Settings $settings
 ```
 
-After the next sign-in, check the same public `/healthz` URL. Before sign-in, Tailscale can be connected while the Windows daemon and desktop tools are still waiting for your session. You can disable the launch task in Task Scheduler. Stop sharing the MCP endpoint with `tailscale funnel --https=443 off` when you intend to take that route offline. [Funnel restart and stop behavior](https://tailscale.com/docs/reference/tailscale-cli/funnel)
+After the next sign-in, check the same public `/healthz` URL. Before sign-in, Tailscale can be connected while the Windows daemon and desktop tools are still waiting for your session. To stop the server, end the `mcpharness` task in Task Scheduler; disable it there to stop the launch at sign-in. Stop sharing the MCP endpoint with `tailscale funnel --https=443 off` when you intend to take that route offline. [Funnel restart and stop behavior](https://tailscale.com/docs/reference/tailscale-cli/funnel)
 
 ## Connect a local MCP client
 

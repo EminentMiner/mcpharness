@@ -131,6 +131,23 @@ npm start
 
 Leave that window open while you use Gemini.
 
+### Optional: start automatically, with no window
+
+To have mcpharness start by itself every time you sign in to Windows, run this once (close any `npm start` window first):
+
+```powershell
+cd C:\mcpharness
+$account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$node = (Get-Command node.exe).Source
+$action = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" -Argument ('--headless "' + $node + '" "C:\mcpharness\src\main.ts" start') -WorkingDirectory C:\mcpharness
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName mcpharness -Action $action -Trigger $trigger -Settings $settings
+Start-ScheduledTask -TaskName mcpharness
+```
+
+It runs in the background, so there's no window to close by accident. After that, skip `npm start` (running both gives "port in use"). To stop it, open **Task Scheduler**, find `mcpharness`, and choose **End** (or **Disable** to stop it starting at sign-in).
+
 ## Admin dashboard (optional)
 
 To see connected accounts and recent activity, or to approve and deny requests in one place:
@@ -144,7 +161,7 @@ Open the link it prints, on this PC. Treat that link like a password: it expires
 
 ## How to turn it off
 
-- Turn mcpharness off by pressing **Ctrl+C** in the `npm start` window, or closing that window.
+- Turn mcpharness off by pressing **Ctrl+C** in the `npm start` window, or closing that window. If you set it to start automatically, end the `mcpharness` task in Task Scheduler instead.
 - To remove the public link completely:
 
 ```powershell
