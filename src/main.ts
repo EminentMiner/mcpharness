@@ -65,8 +65,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       : null
 
     const extraTools: ToolDefinition[] = [
-      createHostTool(config),
-      createWorkflowTool(db, config),
+      createHostTool(config, db),
+      createWorkflowTool(db, config, jobs),
       createArtifactTool(artifactStore, config),
       createBrowserTool(browserManager),
       createLookTool(desktopSidecar),

@@ -395,7 +395,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
             'INVALID_ARGS',
           )
         }
-        const result = await commitStage(stageId, ctx.sessionId)
+        const result = await commitStage(stageId, ctx.familyId)
         return {
           content: [
             {
@@ -418,7 +418,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
             'INVALID_ARGS',
           )
         }
-        discardStage(stageId, ctx.sessionId)
+        discardStage(stageId, ctx.familyId)
         return {
           content: [
             {
@@ -556,7 +556,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         let targetJobCwd = realCwd
 
         if (staged) {
-          stageHandle = createStage(realCwd, config.dataDir, ctx.sessionId)
+          stageHandle = createStage(realCwd, config.dataDir, ctx.familyId)
           targetJobCwd = stageHandle.stagePath
         }
 
@@ -593,7 +593,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
 
         let stageDiff: StageDiff | undefined
         if (stageHandle && settledView.status !== 'running') {
-          stageDiff = getStageDiff(stageHandle.stageId, ctx.sessionId)
+          stageDiff = getStageDiff(stageHandle.stageId, ctx.familyId)
         }
 
         let consequencesTrailer = ''

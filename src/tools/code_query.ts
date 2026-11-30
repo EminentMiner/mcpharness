@@ -171,11 +171,17 @@ export interface FsObservationRecord {
 
 export interface FsObservationStore {
   readonly get: (sessionId: string, targetKey: string) => string | undefined
+  /** Transport session of the latest observation: null = recorded before transports were tracked. */
+  readonly transportOf?: (sessionId: string, targetKey: string) => string | null | undefined
   readonly record: (
     sessionId: string,
     targetKey: string,
     version: string,
-    meta?: { readonly size?: number; readonly mtimeMs?: number },
+    meta?: {
+      readonly size?: number
+      readonly mtimeMs?: number
+      readonly transportId?: string
+    },
   ) => void
   readonly remove?: (sessionId: string, targetKey: string) => void
 }
@@ -199,11 +205,14 @@ export interface CodeQueryDeps {
  * Create an FsObservationStore backed by HarnessDb's fs_observations table.
  */
 export function createSqliteObservationStore(db: HarnessDb): FsObservationStore {
+  const transportStmt = db.prepare(
+    'SELECT transport_id FROM fs_observations WHERE session_id = ? AND path = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1',
+  )
   const selectStmt = db.prepare(
-    'SELECT version FROM fs_observations WHERE session_id = ? AND path = ? ORDER BY observed_at DESC LIMIT 1',
+    'SELECT version FROM fs_observations WHERE session_id = ? AND path = ? ORDER BY observed_at DESC, rowid DESC LIMIT 1',
   )
   const insertStmt = db.prepare(
-    'INSERT INTO fs_observations (obs_id, session_id, path, version, mtime_ms, size_bytes, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO fs_observations (obs_id, session_id, path, version, mtime_ms, size_bytes, observed_at, transport_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
   )
   const deleteStmt = db.prepare('DELETE FROM fs_observations WHERE session_id = ? AND path = ?')
 
@@ -212,11 +221,21 @@ export function createSqliteObservationStore(db: HarnessDb): FsObservationStore 
       const row = selectStmt.get(sessionId, key) as { readonly version?: string } | undefined
       return row?.version
     },
+    transportOf: (sessionId: string, key: string): string | null | undefined => {
+      const row = transportStmt.get(sessionId, key) as
+        | { readonly transport_id?: string | null }
+        | undefined
+      return row ? (row.transport_id ?? null) : undefined
+    },
     record: (
       sessionId: string,
       key: string,
       version: string,
-      meta?: { readonly size?: number; readonly mtimeMs?: number },
+      meta?: {
+        readonly size?: number
+        readonly mtimeMs?: number
+        readonly transportId?: string
+      },
     ): void => {
       insertStmt.run(
         randomUUID(),
@@ -226,6 +245,7 @@ export function createSqliteObservationStore(db: HarnessDb): FsObservationStore 
         Math.trunc(meta?.mtimeMs ?? Date.now()),
         Math.trunc(meta?.size ?? 0),
         Date.now(),
+        meta?.transportId ?? null,
       )
     },
     remove: (sessionId: string, key: string): void => {
@@ -1014,6 +1034,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
           observations.record(ctx.sessionId, tKey, verInfo.version, {
             size: verInfo.size,
             mtimeMs: verInfo.mtimeMs,
+            transportId: ctx.transportId,
           })
 
           const lines = decoded.text.split('\n')
@@ -1084,6 +1105,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
           observations.record(ctx.sessionId, tKey, verInfo.version, {
             size: verInfo.size,
             mtimeMs: verInfo.mtimeMs,
+            transportId: ctx.transportId,
           })
 
           const items = extractOutline(decoded.text)

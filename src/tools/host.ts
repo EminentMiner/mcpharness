@@ -16,6 +16,7 @@ import {
 import os from 'node:os'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import { gitStatus, gitTopLevel } from '../fs/git.ts'
 import { resolveInRoots } from '../fs/paths.ts'
@@ -23,6 +24,7 @@ import { fitToBudget, TOOL_RESULT_BUDGET_BYTES } from '../retention/budget.ts'
 import { discoverSkills, loadWorkspaceInstructions, searchSkills } from '../skills/skills.ts'
 import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 import { computeFileSha256Stream, inspectBinaryHeader, inspectTabularText } from './file_inspect.ts'
+import { formatAge, getHandoff, type HandoffRow, listTasks } from './handoff.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -105,7 +107,7 @@ export function redactProcessCommand(cmd: string): string {
  * larger repo, the repo root is named so ancestor-repo noise is not mistaken for workspace state.
  * Throws when cwd is not inside a git repository.
  */
-async function workspaceGitSummary(cwd: string, signal?: AbortSignal): Promise<string> {
+export async function workspaceGitSummary(cwd: string, signal?: AbortSignal): Promise<string> {
   const rawStatus = (await gitStatus(cwd, ['.'], signal)).trimEnd()
   let untrackedSeen = 0
   let untrackedDropped = 0
@@ -169,7 +171,7 @@ function normalizeFuzzy(value: string): string {
   return value.toLowerCase().replace(/[\s/_-]+/g, '')
 }
 
-function findFuzzyWorkspaceDir(rawTarget: string, cwd: string): string | undefined {
+export function findFuzzyWorkspaceDir(rawTarget: string, cwd: string): string | undefined {
   const expanded = expandUserTarget(rawTarget)
   const resolvedCwd = resolve(cwd)
   const parentCwd = dirname(resolvedCwd)
@@ -523,7 +525,7 @@ function probeToolchainCached(name: string, path: string): Promise<ToolchainEntr
   return result
 }
 
-export function createHostTool(config: McphConfig): ToolDefinition {
+export function createHostTool(config: McphConfig, db?: HarnessDb): ToolDefinition {
   return {
     name: 'host',
     title: 'Host & Workspace Control',
@@ -669,10 +671,38 @@ export function createHostTool(config: McphConfig): ToolDefinition {
               }
             : undefined
 
+        let handoff: HandoffRow | undefined
+        try {
+          handoff = db ? getHandoff(db, ctx.workspace ?? resolved) : undefined
+        } catch {}
+        let tasks: string[] = []
+        try {
+          tasks = db ? listTasks(db, ctx.workspace ?? resolved).map((t) => t.task) : []
+        } catch {}
+        const resume = handoff && {
+          focus: handoff.focus,
+          age: formatAge(handoff.updated_at),
+          by: handoff.family_id === ctx.familyId ? 'this account' : 'another account',
+          ...(tasks.length > 0 ? { tasks } : {}),
+          hint: 'workflow(action="resume") for the full brief',
+        }
+        const resolvedKey = resolved.toLowerCase()
+        const others = (ctx.activeWorkspaces?.() ?? [])
+          .filter((w) => w.path.toLowerCase() !== (ctx.workspace ?? resolved).toLowerCase())
+          .filter((w) => w.path.toLowerCase() !== resolvedKey)
+          .map((w) => ({ path: w.path, focus: w.focus, idle: formatAge(w.lastUsedAt) }))
+
         const payload = {
           cwd: resolved,
           topEntries,
           gitSummary,
+          ...(resume ? { resume } : {}),
+          ...(others.length > 0
+            ? {
+                otherActiveWorkspaces: others,
+                note: 'Several projects are active on this account: pass absolute paths (exec cwd, workflow path) while they are.',
+              }
+            : {}),
           ...(instructions ? { instructions } : {}),
           ...(skills ? { skills } : {}),
         }

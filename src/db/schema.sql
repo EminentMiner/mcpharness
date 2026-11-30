@@ -142,7 +142,8 @@ CREATE TABLE IF NOT EXISTS fs_observations (
   version TEXT NOT NULL,
   mtime_ms INTEGER NOT NULL,
   size_bytes INTEGER NOT NULL,
-  observed_at INTEGER NOT NULL
+  observed_at INTEGER NOT NULL,
+  transport_id TEXT
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_fs_obs_lookup ON fs_observations (session_id, path, observed_at DESC);
@@ -233,4 +234,32 @@ CREATE TABLE IF NOT EXISTS session_workflow (
   plan_markdown TEXT,
   steps_json TEXT,
   updated_at INTEGER NOT NULL
+) STRICT;
+
+-- Latest plan/steps/note per workspace, shared by every OAuth grant (the owner's PC), so a new
+-- chat or Google account can resume. Keyed by canonical workspace path.
+CREATE TABLE IF NOT EXISTS workspace_handoff (
+  workspace TEXT PRIMARY KEY,
+  family_id TEXT,
+  client_id TEXT,
+  focus TEXT,
+  plan_markdown TEXT,
+  steps_json TEXT,
+  note TEXT,
+  activity_json TEXT,
+  updated_at INTEGER NOT NULL
+) STRICT;
+
+-- Per-task lanes inside one workspace (task '' lives in workspace_handoff).
+CREATE TABLE IF NOT EXISTS workspace_tasks (
+  workspace TEXT NOT NULL,
+  task TEXT NOT NULL,
+  family_id TEXT,
+  client_id TEXT,
+  focus TEXT,
+  plan_markdown TEXT,
+  steps_json TEXT,
+  note TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (workspace, task)
 ) STRICT;

@@ -30,6 +30,8 @@ When Antigravity hits its limit, keep working in Gemini Web with the Gemini app 
 
 ## Quick start
 
+**New to this?** Follow the [step-by-step setup guide](docs/SIMPLE_SETUP.md). It covers installing Node.js and Tailscale and connecting Gemini, with copy-paste commands.
+
 **Using an AI coding agent?** Give it the [automated setup instructions](docs/INSTALLATION.md#setup-with-a-coding-agent) and ask it to set up mcpharness on this Windows PC.
 
 1. Download and extract the source. Open PowerShell in the folder containing `package.json`.

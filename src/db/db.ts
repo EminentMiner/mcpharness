@@ -19,6 +19,19 @@ export class HarnessDb {
     this.raw.exec('PRAGMA synchronous = NORMAL;')
     const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8')
     this.raw.exec(schema)
+    // Migration: CREATE TABLE IF NOT EXISTS skips existing tables, so add columns added later.
+    const handoffCols = this.raw.prepare('PRAGMA table_info(workspace_handoff)').all() as Array<{
+      name: string
+    }>
+    if (handoffCols.length > 0 && !handoffCols.some((c) => c.name === 'activity_json')) {
+      this.raw.exec('ALTER TABLE workspace_handoff ADD COLUMN activity_json TEXT;')
+    }
+    const obsCols = this.raw.prepare('PRAGMA table_info(fs_observations)').all() as Array<{
+      name: string
+    }>
+    if (obsCols.length > 0 && !obsCols.some((c) => c.name === 'transport_id')) {
+      this.raw.exec('ALTER TABLE fs_observations ADD COLUMN transport_id TEXT;')
+    }
 
     if (dbPath !== ':memory:') {
       const modeRes = this.raw.prepare('PRAGMA journal_mode;').get() as

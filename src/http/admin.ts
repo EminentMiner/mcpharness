@@ -5,22 +5,56 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { HarnessDb } from '../db/db.ts'
+import { HarnessError } from '../errors.ts'
 import type { JobManager } from '../jobs/jobs.ts'
 import type { PolicyGate } from '../policy/gate.ts'
 import { readBody } from './body.ts'
 import type { OAuthService } from './oauth.ts'
 import { renderDashboardPage, renderLoginPage } from './pages.ts'
 
-/** Applied to every admin HTML page: no framing (clickjacking) and no caching of dashboard state. */
-const HTML_SECURITY_HEADERS = {
-  'X-Frame-Options': 'DENY',
-  'Content-Security-Policy': "frame-ancestors 'none'",
-  'Cache-Control': 'no-store',
-} as const
+/**
+ * Applied to every admin HTML page: no framing (clickjacking), no caching of dashboard state, and a
+ * strict CSP. Only the page's own nonce-tagged script/style may run; nothing external can load.
+ */
+function htmlHeaders(nonce: string): Record<string, string> {
+  return {
+    'Content-Type': 'text/html; charset=utf-8',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': [
+      "default-src 'none'",
+      `script-src 'nonce-${nonce}'`,
+      `style-src 'nonce-${nonce}'`,
+      "connect-src 'self'",
+      "img-src 'self' data:",
+      "form-action 'self'",
+      "base-uri 'none'",
+      "frame-ancestors 'none'",
+    ].join('; '),
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
+  }
+}
+
+const newNonce = (): string => randomBytes(16).toString('base64')
 
 /** Server-side admin sessions last this long from login (fixed, not sliding). */
 const SESSION_TTL_MS = 12 * 3600_000
 const ADMIN_BODY_MAX = 2 * 1024 * 1024
+
+/** Steps are model-written JSON: keep only short string titles/statuses so the payload stays bounded. */
+function parseSteps(json: unknown): Array<{ title: string; status: string }> {
+  if (typeof json !== 'string') return []
+  try {
+    const arr: unknown = JSON.parse(json)
+    if (!Array.isArray(arr)) return []
+    return arr.slice(0, 50).map((s: any) => ({
+      title: String(s?.title ?? '').slice(0, 200),
+      status: String(s?.status ?? '').slice(0, 30),
+    }))
+  } catch {
+    return []
+  }
+}
 
 export class AdminHandler {
   /** In-memory only: sessions die with the process, so a restart signs everyone out. */
@@ -184,6 +218,63 @@ export class AdminHandler {
     return given.length === expected.length && timingSafeEqual(given, expected)
   }
 
+  /** JSON for the dashboard's fetch() calls (Accept: application/json), a redirect for plain form posts. */
+  private respondAction(
+    req: IncomingMessage,
+    res: ServerResponse,
+    status: number,
+    error?: string,
+  ): void {
+    if (req.headers['accept']?.includes('application/json')) {
+      res.writeHead(status, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(error ? { error } : { success: true }))
+    } else {
+      res.writeHead(302, { Location: '/' })
+      res.end()
+    }
+  }
+
+  /** Everything the dashboard shows. Large columns (call results, plan markdown) are deliberately left out. */
+  private buildState(): Record<string, unknown> {
+    const all = (sql: string): unknown[] => this.db.prepare(sql).all()
+    const handoffs = (
+      all(
+        `SELECT h.workspace, h.family_id, h.client_id, h.focus, h.steps_json, h.note, h.updated_at,
+                c.client_name, f.subject
+           FROM workspace_handoff h
+           LEFT JOIN oauth_clients c ON c.client_id = h.client_id
+           LEFT JOIN oauth_families f ON f.family_id = h.family_id
+          ORDER BY h.updated_at DESC LIMIT 30`,
+      ) as Array<Record<string, unknown>>
+    ).map(({ steps_json, ...rest }) => ({ ...rest, steps: parseSteps(steps_json) }))
+    return {
+      serverTime: Date.now(),
+      pendingConsents: this.oauth.listPendingConsents(),
+      pendingApprovals: all(
+        `SELECT approval_id, session_id, tool_name, tier, summary, consequences_json, created_at, expires_at
+           FROM approvals WHERE status = 'pending' ORDER BY created_at DESC`,
+      ),
+      families: all(
+        `SELECT f.family_id, f.client_id, f.subject, f.scope, f.created_at, c.client_name,
+                (SELECT MAX(s.last_seen_at) FROM mcp_sessions s WHERE s.family_id = f.family_id) AS last_seen_at,
+                (SELECT COUNT(*) FROM mcp_sessions s WHERE s.family_id = f.family_id AND s.closed_at IS NULL) AS open_sessions
+           FROM oauth_families f LEFT JOIN oauth_clients c ON c.client_id = f.client_id
+          WHERE f.revoked_at IS NULL ORDER BY f.created_at DESC`,
+      ),
+      sessions: all(
+        `SELECT session_id, family_id, cwd, created_at, last_seen_at FROM mcp_sessions
+          WHERE closed_at IS NULL ORDER BY last_seen_at DESC`,
+      ),
+      recentCalls: all(
+        `SELECT call_id, session_id, tool_name, outcome, error_code, started_at, ended_at
+           FROM calls ORDER BY started_at DESC LIMIT 30`,
+      ),
+      recentAudit: all('SELECT * FROM audit ORDER BY ts DESC LIMIT 30'),
+      jobs: this.jobs.list(),
+      handoffs,
+    }
+  }
+
   /**
    * Checks the local admin host and accepts POSTs only from the dashboard origin.
    * HTTPS is accepted for tailnet access. The initial login uses a single-use bootstrap token before a CSRF token exists.
@@ -253,8 +344,9 @@ export class AdminHandler {
         }
       }
 
-      const html = renderLoginPage({ csrfToken: '' })
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...HTML_SECURITY_HEADERS })
+      const nonce = newNonce()
+      const html = renderLoginPage({ csrfToken: '', nonce })
+      res.writeHead(200, htmlHeaders(nonce))
       res.end(html)
       return
     }
@@ -289,11 +381,13 @@ export class AdminHandler {
         })
         res.end()
       } else {
+        const nonce = newNonce()
         const html = renderLoginPage({
           csrfToken: '',
-          error: 'Invalid authentication credentials',
+          nonce,
+          error: 'That sign-in link is invalid, expired or already used.',
         })
-        res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', ...HTML_SECURITY_HEADERS })
+        res.writeHead(401, htmlHeaders(nonce))
         res.end(html)
       }
       return
@@ -319,63 +413,20 @@ export class AdminHandler {
     }
 
     if (pathname === '/' && method === 'GET') {
-      const csrf = this.csrfForSession(sessionCookie ?? '')
-      const pendingApprovals = this.db
-        .prepare('SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC')
-        .all('pending')
-      const recentCalls = this.db
-        .prepare('SELECT * FROM calls ORDER BY started_at DESC LIMIT 20')
-        .all()
-      const recentAudit = this.db.prepare('SELECT * FROM audit ORDER BY ts DESC LIMIT 20').all()
-      const sessions = this.db.prepare('SELECT * FROM mcp_sessions WHERE closed_at IS NULL').all()
-      const families = this.db
-        .prepare('SELECT * FROM oauth_families WHERE revoked_at IS NULL ORDER BY created_at DESC')
-        .all()
-      const jobs = this.jobs.list()
-
+      const nonce = newNonce()
       const html = renderDashboardPage({
-        csrfToken: csrf,
-        pendingConsents: this.oauth.listPendingConsents(),
-        pendingApprovals,
-        recentCalls,
-        recentAudit,
-        sessions,
-        families,
-        jobs,
+        csrfToken: this.csrfForSession(sessionCookie ?? ''),
+        nonce,
+        state: this.buildState(),
       })
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...HTML_SECURITY_HEADERS })
+      res.writeHead(200, htmlHeaders(nonce))
       res.end(html)
       return
     }
 
     if (pathname === '/api/state' && method === 'GET') {
-      const pendingApprovals = this.db
-        .prepare('SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC')
-        .all('pending')
-      const recentCalls = this.db
-        .prepare('SELECT * FROM calls ORDER BY started_at DESC LIMIT 20')
-        .all()
-      const recentAudit = this.db.prepare('SELECT * FROM audit ORDER BY ts DESC LIMIT 20').all()
-      const sessions = this.db.prepare('SELECT * FROM mcp_sessions WHERE closed_at IS NULL').all()
-      const families = this.db
-        .prepare('SELECT * FROM oauth_families WHERE revoked_at IS NULL ORDER BY created_at DESC')
-        .all()
-      const jobs = this.jobs.list()
-
-      const pendingConsents = this.oauth.listPendingConsents()
-
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(
-        JSON.stringify({
-          pendingApprovals,
-          pendingConsents,
-          recentCalls,
-          recentAudit,
-          sessions,
-          families,
-          jobs,
-        }),
-      )
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(this.buildState()))
       return
     }
 
@@ -458,17 +509,27 @@ export class AdminHandler {
     if (familyRevokeMatch && method === 'POST') {
       const familyId = familyRevokeMatch[1]
       if (familyId) {
-        this.oauth.revokeFamily(familyId, 'admin')
-        res.writeHead(302, { Location: '/' })
-        res.end()
+        const ok = this.oauth.revokeFamily(familyId, 'admin')
+        this.respondAction(req, res, ok ? 200 : 404, ok ? undefined : 'NOT_FOUND')
         return
       }
     }
 
     if (pathname === '/api/jobs/kill-all' && method === 'POST') {
       await this.jobs.dispose()
-      res.writeHead(302, { Location: '/' })
-      res.end()
+      this.respondAction(req, res, 200)
+      return
+    }
+
+    const jobKillMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/kill$/)
+    if (jobKillMatch && method === 'POST') {
+      try {
+        await this.jobs.kill(jobKillMatch[1] ?? '')
+        this.respondAction(req, res, 200)
+      } catch (err) {
+        if (!(err instanceof HarnessError)) throw err
+        this.respondAction(req, res, 404, 'NOT_FOUND')
+      }
       return
     }
 

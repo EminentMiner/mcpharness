@@ -624,11 +624,28 @@ export function createCodePatchTool(deps: CodePatchDeps): ToolDefinition {
 
           if (op.kind === 'add') {
             if (existsSync(resolvedPath)) {
-              const expected = casMap.get(tKey) ?? observations.get(ctx.sessionId, tKey)
+              const pinned = casMap.get(tKey)
+              const expected = pinned ?? observations.get(ctx.sessionId, tKey)
               if (!expected) {
                 throw new HarnessError(`Target file already exists: ${op.path}`, 'FS_EXISTS', {
                   hint: 'Read it with code_query first, then *** Add File overwrites it (whole-file rewrite), or use *** Update File for small edits.',
                 })
+              }
+              // Whole-file overwrite: while several chats appear active here, an observation from another
+              // transport may belong to another chat. A single chat also spreads over pooled transports,
+              // so only enforce this when the project looks shared.
+              const seenOn = pinned ? undefined : observations.transportOf?.(ctx.sessionId, tKey)
+              if (
+                ctx.sharedWorkspace === true &&
+                ctx.transportId !== undefined &&
+                typeof seenOn === 'string' &&
+                seenOn !== ctx.transportId
+              ) {
+                throw new HarnessError(
+                  `Another chat may have changed this file since you read it; re-read it (code_query read) and pass versions:[{path,version}]: ${op.path}`,
+                  'FS_STALE_VERSION',
+                  { data: { path: op.path } },
+                )
               }
               const st = statSync(resolvedPath, { bigint: true })
               if (!st.isFile()) {
@@ -931,6 +948,7 @@ export function createCodePatchTool(deps: CodePatchDeps): ToolDefinition {
             observations.record(ctx.sessionId, p.moveToKey, verInfo.version, {
               size: verInfo.size,
               mtimeMs: verInfo.mtimeMs,
+              transportId: ctx.transportId,
             })
             updatedVersions[p.op.kind === 'update' ? (p.op.moveTo ?? p.path) : p.path] =
               verInfo.version
@@ -939,6 +957,7 @@ export function createCodePatchTool(deps: CodePatchDeps): ToolDefinition {
             observations.record(ctx.sessionId, p.tKey, verInfo.version, {
               size: verInfo.size,
               mtimeMs: verInfo.mtimeMs,
+              transportId: ctx.transportId,
             })
             updatedVersions[p.path] = verInfo.version
           }

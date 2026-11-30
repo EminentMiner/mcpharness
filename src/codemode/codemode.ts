@@ -144,6 +144,8 @@ export class CodeModeManager {
     let callCount = 0
     const failures = new Map<number, FailedCall & { readonly thrown: boolean }>()
     let activeCwd = ctx.cwd
+    /** Project to fall back on when several are active and an inner call names none. */
+    let preferWs = ctx.workspace
     const startedAt = Date.now()
 
     const onRpc = async (
@@ -284,12 +286,18 @@ export class CodeModeManager {
 
       let res: ToolResult
       try {
+        // Inner calls resolve their own project from their own arguments.
+        const scope = await ctx.resolveScope?.(targetTool, mappedArgs, preferWs)
         res = await dispatch(targetTool, mappedArgs, {
           ...ctx,
-          cwd: activeCwd,
+          ...(scope ? { sessionId: scope.sessionId, workspace: scope.workspace } : {}),
+          cwd: scope?.cwd ?? activeCwd,
           setCwd: (nextCwd: string) => {
             activeCwd = nextCwd
-            ctx.setCwd?.(nextCwd)
+            if (scope) {
+              scope.setCwd(nextCwd)
+              preferWs = scope.workspace ?? preferWs
+            } else ctx.setCwd?.(nextCwd)
           },
           callId: `${ctx.callId}:cm_${callCount}`,
           signal: abortController.signal,

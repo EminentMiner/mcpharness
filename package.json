@@ -19,7 +19,8 @@
     "mcph.config.example.json",
     "third_party/codex-LICENSE",
     "docs/INSTALLATION.md",
-    "docs/USAGE.md"
+    "docs/USAGE.md",
+    "docs/SIMPLE_SETUP.md"
   ],
   "scripts": {
     "start": "node src/main.ts",

@@ -88,10 +88,38 @@ export interface ToolContext {
   readonly callId: string
   readonly sessionId: string
   readonly familyId: string
+  readonly clientId?: string
   readonly cwd: string
   readonly setCwd: (nextCwd: string) => void
   readonly signal: AbortSignal
+  /** Mcp-Session-Id of the transport that carried this call (a chat may span several). */
+  readonly transportId?: string
+  /** Likely several chats in this project right now (overlapping calls from different transports). */
+  readonly sharedWorkspace?: boolean
+  /** Canonical project folder this call was resolved to; undefined = family-level session. */
+  readonly workspace?: string
+  /** Projects currently active on this account (newest first). */
+  readonly activeWorkspaces?: () => ReadonlyArray<ActiveWorkspaceInfo>
+  /** Re-resolves the session/cwd for an inner call (code mode); prefer = fallback project. */
+  readonly resolveScope?: (
+    tool: string,
+    args: Record<string, unknown>,
+    prefer?: string,
+  ) => Promise<ToolScope>
   readonly progress?: (progress: number, total?: number, message?: string) => void
+}
+
+export interface ActiveWorkspaceInfo {
+  readonly path: string
+  readonly lastUsedAt: number
+  readonly focus?: string
+}
+
+export interface ToolScope {
+  readonly sessionId: string
+  readonly cwd: string
+  readonly workspace?: string
+  readonly setCwd: (nextCwd: string) => void
 }
 
 export type McpContentBlock =
