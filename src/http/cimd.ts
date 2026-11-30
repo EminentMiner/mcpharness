@@ -3,7 +3,7 @@
  */
 
 import * as dns from 'node:dns'
-import * as https from 'node:https'
+import https from 'node:https'
 import * as net from 'node:net'
 import { HarnessError } from '../errors.ts'
 
@@ -81,15 +81,13 @@ export function isBlockedIp(ip: string): boolean {
   return true
 }
 
-/**
- * Fetch and validate a Client ID Metadata Document (CIMD).
- */
 /** Max simultaneous CIMD fetches; further callers fail fast instead of queueing DNS + sockets. */
 const MAX_CONCURRENT_CIMD = 4
 /** Wall-clock cap for one CIMD fetch, covering DNS, connect, TLS and body. */
 const CIMD_DEADLINE_MS = 5000
 let cimdInFlight = 0
 
+/** Fetches and validates a Client ID Metadata Document (CIMD). */
 export async function fetchCimdMetadata(
   clientIdUrl: string,
   options?: {
@@ -163,6 +161,8 @@ async function fetchCimdInner(
     const req = https.request(
       clientIdUrl,
       {
+        agent: false,
+        family: pinAddr.family,
         method: 'GET',
         servername: hostname,
         lookup: (_host, _opts, callback) => {
@@ -229,16 +229,28 @@ async function fetchCimdInner(
               return
             }
 
-            const rawAuthMethod = json['token_endpoint_auth_method']
-            let authMethod: 'none' | 'client_secret_post' | 'client_secret_basic' = 'none'
+            const preferredMethod = json.token_endpoint_auth_method
+            const advertisedMethods = json.token_endpoint_auth_methods_supported
+            let authMethod: CimdMetadata['authMethod']
             if (
-              rawAuthMethod === 'client_secret_post' ||
-              rawAuthMethod === 'client_secret_basic' ||
-              rawAuthMethod === 'none'
+              (preferredMethod === 'client_secret_post' ||
+                preferredMethod === 'client_secret_basic' ||
+                preferredMethod === 'none') &&
+              (!Array.isArray(advertisedMethods) || advertisedMethods.includes(preferredMethod))
             ) {
-              authMethod = rawAuthMethod
+              authMethod = preferredMethod
+            } else if (
+              Array.isArray(advertisedMethods)
+                ? advertisedMethods.includes('none')
+                : preferredMethod === undefined
+            ) {
+              authMethod = 'none'
+            } else {
+              reject(
+                new HarnessError('Unsupported CIMD token endpoint auth method', 'INVALID_ARGS'),
+              )
+              return
             }
-
             resolve({
               clientId: clientIdUrl,
               clientName,

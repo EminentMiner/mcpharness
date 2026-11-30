@@ -99,6 +99,12 @@ Register-ScheduledTask -TaskName 'mcpharness' -Action $action -Trigger $trigger 
 
 After the next sign-in, check the same public `/healthz` URL. Before sign-in, Tailscale can be connected while the Windows daemon and desktop tools are still waiting for your session. To stop the server, end the `mcpharness` task in Task Scheduler; disable it there to stop the launch at sign-in. Stop sharing the MCP endpoint with `tailscale funnel --https=443 off` when you intend to take that route offline. [Funnel restart and stop behavior](https://tailscale.com/docs/reference/tailscale-cli/funnel)
 
+## Connect ChatGPT or Codex
+
+In ChatGPT on the web, open **Plugins → Add custom MCP server** and enter the same public `https://YOUR-HOST/mcp` URL used for Gemini. Choose **OAuth** and leave client credentials blank for automatic registration. Select **Connect** on the plugin page, then approve the Windows dialog if its match code agrees with the browser page. You can also approve from the local mcpharness dashboard. Available tools depend on your ChatGPT plan and workspace. [ChatGPT setup and availability](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+
+To add the same server in Codex, run `codex mcp add mcpharness --url https://YOUR-HOST/mcp` and complete OAuth. [Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp)
+
 ## Connect a local MCP client
 
 1. Open your client’s MCP or connector settings. Choose a Streamable HTTP connection with OAuth support and enter `http://127.0.0.1:7801/mcp`.

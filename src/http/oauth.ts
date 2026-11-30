@@ -117,6 +117,22 @@ function parseScope(raw: string | null): string | null {
   return tokens.every((t) => supported.includes(t)) ? tokens.join(' ') : null
 }
 
+function parseBasicClientAuth(header: string | undefined) {
+  const encoded = header?.match(/^Basic ([A-Za-z0-9+/]+={0,2})$/i)?.[1]
+  if (!encoded) return null
+  const decoded = Buffer.from(encoded, 'base64').toString('utf8')
+  const colon = decoded.indexOf(':')
+  if (colon < 1) return null
+  try {
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, colon).replaceAll('+', ' ')),
+      secret: decodeURIComponent(decoded.slice(colon + 1).replaceAll('+', ' ')),
+    }
+  } catch {
+    return null
+  }
+}
+
 /**
  * Behind Tailscale Serve/Funnel every request arrives from loopback and the proxy sets
  * X-Forwarded-For, so key the rate limits by that address when the socket is loopback.
@@ -605,6 +621,7 @@ export class OAuthService {
           response_types_supported: ['code'],
           grant_types_supported: ['authorization_code', 'refresh_token'],
           code_challenge_methods_supported: ['S256'],
+          scopes_supported: [...SCOPES_SUPPORTED],
           token_endpoint_auth_methods_supported: [
             'none',
             'client_secret_post',
@@ -790,7 +807,14 @@ export class OAuthService {
         validUris = []
       }
 
-      if (!validUris.includes(redirectUri)) {
+      const loopbackCallback =
+        isCimdClientId(clientId) &&
+        !this.config.staticClients.some((client) => client.clientId === clientId) &&
+        isAllowedRedirectUri(redirectUri) &&
+        validUris.includes(
+          redirectUri.replace(/^(http:\/\/(?:127\.0\.0\.1|localhost)):\d+(?=\/)/, '$1'),
+        )
+      if (!validUris.includes(redirectUri) && !loopbackCallback) {
         res.writeHead(400, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'invalid_redirect_uri' }))
         return true
@@ -867,14 +891,47 @@ export class OAuthService {
       try {
         const body = await parseBody(req)
         const grantType = typeof body['grant_type'] === 'string' ? body['grant_type'] : ''
+        if (body.client_assertion !== undefined || body.client_assertion_type !== undefined) {
+          res.writeHead(401, NO_STORE_JSON)
+          res.end(JSON.stringify({ error: 'invalid_client' }))
+          return true
+        }
+
+        const authorization = req.headers.authorization
+        const basic = parseBasicClientAuth(authorization)
+        const bodyClientId = typeof body.client_id === 'string' ? body.client_id : ''
+        const clientId = basic?.clientId ?? bodyClientId
+        if (clientId && (grantType === 'authorization_code' || grantType === 'refresh_token')) {
+          const client = this.db
+            .prepare('SELECT auth_method, secret_hash FROM oauth_clients WHERE client_id = ?')
+            .get(clientId) as { auth_method: string; secret_hash: string | null } | undefined
+          let valid = false
+          if (client?.auth_method === 'none') {
+            valid = !authorization
+          } else if (client?.auth_method === 'client_secret_basic') {
+            valid =
+              !!basic &&
+              (!bodyClientId || bodyClientId === clientId) &&
+              createHash('sha256').update(basic.secret).digest('hex') === client.secret_hash
+          } else if (client?.auth_method === 'client_secret_post') {
+            const secret = body.client_secret
+            valid =
+              !authorization &&
+              typeof secret === 'string' &&
+              createHash('sha256').update(secret).digest('hex') === client.secret_hash
+          }
+          if (!valid) {
+            res.writeHead(client ? 401 : 400, NO_STORE_JSON)
+            res.end(JSON.stringify({ error: 'invalid_client' }))
+            return true
+          }
+        }
 
         if (grantType === 'authorization_code') {
           const code = typeof body['code'] === 'string' ? body['code'] : ''
           const redirectUri = typeof body['redirect_uri'] === 'string' ? body['redirect_uri'] : ''
           const codeVerifier =
             typeof body['code_verifier'] === 'string' ? body['code_verifier'] : ''
-          const clientId = typeof body['client_id'] === 'string' ? body['client_id'] : ''
-
           if (
             !code ||
             !redirectUri ||
@@ -885,57 +942,6 @@ export class OAuthService {
             res.writeHead(400, NO_STORE_JSON)
             res.end(JSON.stringify({ error: 'invalid_request' }))
             return true
-          }
-
-          const clientRow = this.db
-            .prepare(
-              `SELECT client_id, auth_method, secret_hash FROM oauth_clients WHERE client_id = ?`,
-            )
-            .get(clientId) as
-            | { client_id: string; auth_method: string; secret_hash: string | null }
-            | undefined
-
-          if (!clientRow) {
-            res.writeHead(400, NO_STORE_JSON)
-            res.end(JSON.stringify({ error: 'invalid_client' }))
-            return true
-          }
-
-          if (clientRow.auth_method === 'client_secret_post') {
-            const secret = body['client_secret']
-            if (typeof secret !== 'string' || !clientRow.secret_hash) {
-              res.writeHead(401, NO_STORE_JSON)
-              res.end(JSON.stringify({ error: 'invalid_client' }))
-              return true
-            }
-            const h = createHash('sha256').update(secret).digest('hex')
-            if (h !== clientRow.secret_hash) {
-              res.writeHead(401, NO_STORE_JSON)
-              res.end(JSON.stringify({ error: 'invalid_client' }))
-              return true
-            }
-          } else if (clientRow.auth_method === 'client_secret_basic') {
-            const authHdr = req.headers['authorization']
-            if (!authHdr || !authHdr.startsWith('Basic ')) {
-              res.writeHead(401, NO_STORE_JSON)
-              res.end(JSON.stringify({ error: 'invalid_client' }))
-              return true
-            }
-            const decoded = Buffer.from(authHdr.slice(6), 'base64').toString('utf8')
-            const colonIdx = decoded.indexOf(':')
-            const bUser = colonIdx !== -1 ? decoded.slice(0, colonIdx) : decoded
-            const bPass = colonIdx !== -1 ? decoded.slice(colonIdx + 1) : ''
-            if (bUser !== clientId || !clientRow.secret_hash) {
-              res.writeHead(401, NO_STORE_JSON)
-              res.end(JSON.stringify({ error: 'invalid_client' }))
-              return true
-            }
-            const h = createHash('sha256').update(bPass).digest('hex')
-            if (h !== clientRow.secret_hash) {
-              res.writeHead(401, NO_STORE_JSON)
-              res.end(JSON.stringify({ error: 'invalid_client' }))
-              return true
-            }
           }
 
           const codeHash = createHash('sha256').update(code).digest('hex')
@@ -1031,8 +1037,6 @@ export class OAuthService {
         if (grantType === 'refresh_token') {
           const refreshToken =
             typeof body['refresh_token'] === 'string' ? body['refresh_token'] : ''
-          const clientId = typeof body['client_id'] === 'string' ? body['client_id'] : ''
-
           if (!refreshToken || !clientId) {
             res.writeHead(400, NO_STORE_JSON)
             res.end(JSON.stringify({ error: 'invalid_request' }))

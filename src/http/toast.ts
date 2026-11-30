@@ -103,17 +103,29 @@ export type ConsentDialogResult = 'approve' | 'deny' | 'timeout' | 'unavailable'
 const CONSENT_PS_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 try {
-  Add-Type -AssemblyName System.Windows.Forms
-  $owner = New-Object System.Windows.Forms.Form
-  $owner.TopMost = $true
-  $r = [System.Windows.Forms.MessageBox]::Show(
-    $owner,
-    $env:MCPH_CONSENT_TEXT,
-    $env:MCPH_CONSENT_TITLE,
-    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-    [System.Windows.Forms.MessageBoxIcon]::Question,
-    [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
-  [Console]::Out.Write($(if ($r -eq [System.Windows.Forms.DialogResult]::Yes) { 'approve' } else { 'deny' }))
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class McphConsentDialog
+{
+    private const uint YesNo = 0x00000004;
+    private const uint InformationIcon = 0x00000040;
+    private const uint DefaultSecondButton = 0x00000100;
+    private const uint SetForeground = 0x00010000;
+    private const uint TopMost = 0x00040000;
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint style);
+    public static int Show(string text, string caption)
+    {
+        return MessageBoxW(IntPtr.Zero, text, caption,
+            YesNo | InformationIcon | DefaultSecondButton | SetForeground | TopMost);
+    }
+}
+'@
+  $r = [McphConsentDialog]::Show($env:MCPH_CONSENT_TEXT, $env:MCPH_CONSENT_TITLE)
+  if ($r -eq 6) { [Console]::Out.Write('approve') }
+  elseif ($r -eq 7) { [Console]::Out.Write('deny') }
+  else { exit 2 }
 } catch {
   exit 2
 }
