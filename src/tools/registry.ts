@@ -1,0 +1,111 @@
+/**
+ * Tool registry and dispatcher for mcph harness.
+ */
+
+import type { HarnessDb } from '../db/db.ts'
+import { HarnessError } from '../errors.ts'
+import type { JobManager } from '../jobs/jobs.ts'
+import type { PolicyGate } from '../policy/gate.ts'
+import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
+import { createCodePatchTool } from './code_patch.ts'
+import { createCodeQueryTool } from './code_query.ts'
+import { createExecTool } from './exec.ts'
+import { cleanGeminiToolSchema } from './schema-clean.ts'
+import { validateArgs } from './validate.ts'
+
+export interface ToolRegistryOptions {
+  readonly db: HarnessDb
+  readonly config: McphConfig
+  readonly jobs: JobManager
+  readonly gate: PolicyGate
+  readonly extraTools?: readonly ToolDefinition[]
+}
+
+/**
+ * Manages tool registration, input validation, cleaning, and dispatching.
+ */
+export class ToolRegistry {
+  private readonly tools = new Map<string, ToolDefinition>()
+  private readonly gate: PolicyGate
+
+  constructor(options: ToolRegistryOptions) {
+    this.gate = options.gate
+
+    const queryTool = createCodeQueryTool({
+      roots: options.config.roots,
+      rgPath: options.config.rgPath,
+      dataDir: options.config.dataDir,
+      db: options.db,
+    })
+    const patchTool = createCodePatchTool({
+      roots: options.config.roots,
+      dataDir: options.config.dataDir,
+      db: options.db,
+    })
+    const execTool = createExecTool(options.jobs, options.config)
+
+    this.register(queryTool)
+    this.register(patchTool)
+    this.register(execTool)
+
+    if (options.extraTools) {
+      for (const t of options.extraTools) {
+        this.register(t)
+      }
+    }
+  }
+
+  /**
+   * Register a tool definition.
+   */
+  register(tool: ToolDefinition): void {
+    this.tools.set(tool.name, tool)
+  }
+
+  /**
+   * Get a registered tool definition by name.
+   */
+  getTool(name: string): ToolDefinition | undefined {
+    return this.tools.get(name)
+  }
+
+  /**
+   * List all registered tools with cleaned Gemini schemas.
+   */
+  listTools() {
+    const list: Array<{
+      readonly name: string
+      readonly title: string
+      readonly description: string
+      readonly inputSchema: Record<string, unknown>
+      readonly annotations: ToolDefinition['annotations']
+    }> = []
+
+    for (const tool of this.tools.values()) {
+      list.push({
+        name: tool.name,
+        title: tool.title,
+        description: tool.description,
+        inputSchema: cleanGeminiToolSchema(tool.inputSchema as unknown as Record<string, unknown>),
+        annotations: tool.annotations,
+      })
+    }
+    return list
+  }
+
+  /**
+   * Call a registered tool by name with raw arguments, validating schema and dispatching through policy gate.
+   */
+  async callTool(name: string, rawArgs: unknown, ctx: ToolContext): Promise<ToolResult> {
+    const tool = this.tools.get(name)
+    if (!tool) {
+      const registeredNames = Array.from(this.tools.keys()).sort().join(', ')
+      throw new HarnessError(`Unknown tool: ${name}`, 'INVALID_ARGS', {
+        hint: `Registered tools: [${registeredNames}]. Verify the tool name.`,
+      })
+    }
+
+    const validatedArgs = validateArgs(tool.inputSchema, rawArgs, tool.name)
+    return await this.gate.dispatchToolCall(tool, validatedArgs, ctx)
+  }
+}

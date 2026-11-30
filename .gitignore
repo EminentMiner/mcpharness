@@ -1,0 +1,5 @@
+/mcph.config.json
+/node_modules/
+/.mcph-local/
+*.log
+*.tgz

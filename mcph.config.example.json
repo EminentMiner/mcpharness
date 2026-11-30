@@ -1,0 +1,10 @@
+{
+  "roots": [
+    "."
+  ],
+  "publicPort": 7801,
+  "adminPort": 7802,
+  "fullComputerAccess": false,
+  "policyMode": "strict",
+  "enableCodeMode": true
+}

@@ -1,0 +1,28 @@
+{
+  "name": "mcpharness",
+  "version": "1.0.0",
+  "description": "Give Gemini Web a Windows workspace, terminal, browser, and desktop. Keep working on Gemini app limits when your Antigravity quota runs out.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "private": true,
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "node": ">=26.7.0"
+  },
+  "files": [
+    "src/**/*.ts",
+    "src/db/schema.sql",
+    "native/build.ts",
+    "native/**/*.cs",
+    "mcph.config.example.json",
+    "third_party/codex-LICENSE",
+    "docs/INSTALLATION.md",
+    "docs/USAGE.md"
+  ],
+  "scripts": {
+    "start": "node src/main.ts",
+    "admin-link": "node src/main.ts admin-link"
+  }
+}

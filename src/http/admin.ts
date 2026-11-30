@@ -1,0 +1,478 @@
+/**
+ * Admin handler providing secure cookie auth, bootstrap token links, OAuth consent approval, and dashboard APIs.
+ */
+
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { HarnessDb } from '../db/db.ts'
+import type { JobManager } from '../jobs/jobs.ts'
+import type { PolicyGate } from '../policy/gate.ts'
+import { readBody } from './body.ts'
+import type { OAuthService } from './oauth.ts'
+import { renderDashboardPage, renderLoginPage } from './pages.ts'
+
+/** Applied to every admin HTML page: no framing (clickjacking) and no caching of dashboard state. */
+const HTML_SECURITY_HEADERS = {
+  'X-Frame-Options': 'DENY',
+  'Content-Security-Policy': "frame-ancestors 'none'",
+  'Cache-Control': 'no-store',
+} as const
+
+/** Server-side admin sessions last this long from login (fixed, not sliding). */
+const SESSION_TTL_MS = 12 * 3600_000
+const ADMIN_BODY_MAX = 2 * 1024 * 1024
+
+export class AdminHandler {
+  /** In-memory only: sessions die with the process, so a restart signs everyone out. */
+  private readonly sessions = new Map<string, number>()
+  private readonly sessionTtlMs: number
+  private db: HarnessDb
+  private adminPort: number
+  private gate: PolicyGate
+  private oauth: OAuthService
+  private jobs: JobManager
+
+  constructor(options: {
+    readonly db: HarnessDb
+    readonly adminPort: number
+    readonly gate: PolicyGate
+    readonly oauth: OAuthService
+    readonly jobs: JobManager
+    readonly sessionTtlMs?: number
+  }) {
+    this.sessionTtlMs = options.sessionTtlMs ?? SESSION_TTL_MS
+    this.db = options.db
+    this.adminPort = options.adminPort
+    this.gate = options.gate
+    this.oauth = options.oauth
+    this.jobs = options.jobs
+    this.ensureMetaSecrets()
+  }
+
+  private ensureMetaSecrets(): void {
+    const existingSecret = this.db
+      .prepare('SELECT value FROM meta WHERE key = ?')
+      .get('admin_cookie_secret') as { value?: string } | undefined
+    if (!existingSecret) {
+      const secret = randomBytes(32).toString('hex')
+      this.db
+        .prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
+        .run('admin_cookie_secret', secret)
+    }
+  }
+
+  private getCookieSecret(): string {
+    const row = this.db
+      .prepare('SELECT value FROM meta WHERE key = ?')
+      .get('admin_cookie_secret') as { value?: string } | undefined
+    return row?.value ?? randomBytes(32).toString('hex')
+  }
+
+  private signCookie(val: string): string {
+    const secret = this.getCookieSecret()
+    const sig = createHash('sha256').update(`${val}.${secret}`).digest('hex')
+    return `${val}.${sig}`
+  }
+
+  /** Valid only if the HMAC checks out AND the session id is live and unexpired server-side. */
+  private verifyCookie(signed: string | undefined): boolean {
+    if (!signed) return false
+    const idx = signed.lastIndexOf('.')
+    if (idx === -1) return false
+    const val = signed.slice(0, idx)
+    const sig = signed.slice(idx + 1)
+    const expectedSig = createHash('sha256')
+      .update(`${val}.${this.getCookieSecret()}`)
+      .digest('hex')
+    if (sig.length !== expectedSig.length) return false
+    try {
+      if (!timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expectedSig, 'hex'))) return false
+    } catch {
+      return false
+    }
+    const expiresAt = this.sessions.get(val)
+    if (expiresAt === undefined) return false
+    if (expiresAt <= Date.now()) {
+      this.sessions.delete(val)
+      return false
+    }
+    return true
+  }
+
+  /** Mint a random 32-byte session id, remember it server-side, and return the signed cookie value. */
+  private createSession(): string {
+    const now = Date.now()
+    for (const [id, exp] of this.sessions) if (exp <= now) this.sessions.delete(id)
+    const id = randomBytes(32).toString('hex')
+    this.sessions.set(id, now + this.sessionTtlMs)
+    return this.signCookie(id)
+  }
+
+  private sessionCookieHeader(signed: string, req: IncomingMessage): string {
+    const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''
+    return `mcph_admin=${signed}; HttpOnly; SameSite=Strict; Path=/${secure}`
+  }
+
+  private parseCookies(req: IncomingMessage): Record<string, string> {
+    const list: Record<string, string> = {}
+    const cookieHeader = req.headers.cookie
+    if (!cookieHeader) return list
+    for (const cookie of cookieHeader.split(';')) {
+      const parts = cookie.split('=')
+      const name = parts[0]?.trim()
+      const val = parts[1]?.trim()
+      if (name && val) {
+        list[name] = decodeURIComponent(val)
+      }
+    }
+    return list
+  }
+
+  public static createBootstrapLink(
+    db: HarnessDb,
+    adminPort: number,
+    ttlMs = 600_000,
+  ): { readonly url: string; readonly token: string; readonly expiresAt: number } {
+    const token = randomBytes(32).toString('hex')
+    const hash = createHash('sha256').update(token).digest('hex')
+    const expiresAt = Date.now() + ttlMs
+
+    db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+      'admin_bootstrap_hash',
+      hash,
+    )
+    db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+      'admin_bootstrap_expires_at',
+      String(expiresAt),
+    )
+
+    return {
+      url: `http://127.0.0.1:${adminPort}/login?token=${token}`,
+      token,
+      expiresAt,
+    }
+  }
+
+  private async parseBody(req: IncomingMessage): Promise<Record<string, string>> {
+    const body = await readBody(req, ADMIN_BODY_MAX)
+    const contentType = req.headers['content-type'] ?? ''
+    if (contentType.includes('application/json')) {
+      try {
+        const parsed = JSON.parse(body || '{}')
+        return typeof parsed === 'object' && parsed !== null ? parsed : {}
+      } catch {
+        return {}
+      }
+    }
+    const result: Record<string, string> = {}
+    for (const [k, v] of new URLSearchParams(body).entries()) result[k] = v
+    return result
+  }
+
+  /**
+   * CSRF token bound to the signed session cookie. Unauthenticated pages get none, so a token
+   * scraped from the login page cannot authorize state-changing calls.
+   */
+  private csrfForSession(signedCookie: string): string {
+    return createHmac('sha256', this.getCookieSecret()).update(`csrf:${signedCookie}`).digest('hex')
+  }
+
+  private verifyCsrfToken(token: string | undefined, signedCookie: string | undefined): boolean {
+    if (!token || !signedCookie) return false
+    const expected = Buffer.from(this.csrfForSession(signedCookie), 'utf8')
+    const given = Buffer.from(token, 'utf8')
+    return given.length === expected.length && timingSafeEqual(given, expected)
+  }
+
+  /**
+   * Checks the local admin host and accepts POSTs only from the dashboard origin.
+   * HTTPS is accepted for tailnet access. The initial login uses a single-use bootstrap token before a CSRF token exists.
+   */
+  public async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = req.method ?? 'GET'
+
+    const host = req.headers.host ?? ''
+    if (!/^(127\.0\.0\.1|localhost):\d{1,5}$/.test(host)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' })
+      res.end('Forbidden Host')
+      return
+    }
+
+    let urlObj: URL
+    try {
+      const target = req.url ?? '/'
+      if (!target.startsWith('/') || target.startsWith('//')) throw new Error('bad target')
+      urlObj = new URL(target, `http://${host}`)
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain' })
+      res.end('Bad Request')
+      return
+    }
+    const pathname = urlObj.pathname
+
+    if (method === 'POST') {
+      const origin = req.headers.origin
+      const fetchSite = req.headers['sec-fetch-site']
+      const crossOrigin =
+        origin !== undefined && origin !== `http://${host}` && origin !== `https://${host}`
+      const crossSite = fetchSite !== undefined && fetchSite !== 'same-origin'
+      if (crossOrigin || crossSite) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' })
+        res.end('Forbidden Origin')
+        return
+      }
+    }
+
+    const cookies = this.parseCookies(req)
+    const sessionCookie = cookies['mcph_admin']
+    const isAuthenticated = this.verifyCookie(sessionCookie)
+
+    if (pathname === '/login' && method === 'GET') {
+      const token = urlObj.searchParams.get('token')
+      if (token) {
+        const hash = createHash('sha256').update(token).digest('hex')
+        const storedHashRow = this.db
+          .prepare('SELECT value FROM meta WHERE key = ?')
+          .get('admin_bootstrap_hash') as { value?: string } | undefined
+        const expiresRow = this.db
+          .prepare('SELECT value FROM meta WHERE key = ?')
+          .get('admin_bootstrap_expires_at') as { value?: string } | undefined
+        const expiresAt = expiresRow ? Number(expiresRow.value) : 0
+
+        if (storedHashRow?.value === hash && Date.now() < expiresAt) {
+          this.db
+            .prepare('DELETE FROM meta WHERE key IN (?, ?)')
+            .run('admin_bootstrap_hash', 'admin_bootstrap_expires_at')
+          const signed = this.createSession()
+          res.writeHead(302, {
+            'Set-Cookie': this.sessionCookieHeader(signed, req),
+            Location: '/',
+          })
+          res.end()
+          return
+        }
+      }
+
+      const html = renderLoginPage({ csrfToken: '' })
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...HTML_SECURITY_HEADERS })
+      res.end(html)
+      return
+    }
+
+    if (pathname === '/login' && method === 'POST') {
+      const body = await this.parseBody(req)
+      const token = body['token']
+      let success = false
+      if (token) {
+        const hash = createHash('sha256').update(token).digest('hex')
+        const storedHashRow = this.db
+          .prepare('SELECT value FROM meta WHERE key = ?')
+          .get('admin_bootstrap_hash') as { value?: string } | undefined
+        const expiresRow = this.db
+          .prepare('SELECT value FROM meta WHERE key = ?')
+          .get('admin_bootstrap_expires_at') as { value?: string } | undefined
+        const expiresAt = expiresRow ? Number(expiresRow.value) : 0
+
+        if (storedHashRow?.value === hash && Date.now() < expiresAt) {
+          this.db
+            .prepare('DELETE FROM meta WHERE key IN (?, ?)')
+            .run('admin_bootstrap_hash', 'admin_bootstrap_expires_at')
+          success = true
+        }
+      }
+
+      if (success) {
+        const signed = this.createSession()
+        res.writeHead(302, {
+          'Set-Cookie': this.sessionCookieHeader(signed, req),
+          Location: '/',
+        })
+        res.end()
+      } else {
+        const html = renderLoginPage({
+          csrfToken: '',
+          error: 'Invalid authentication credentials',
+        })
+        res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', ...HTML_SECURITY_HEADERS })
+        res.end(html)
+      }
+      return
+    }
+
+    if (pathname === '/logout' && method === 'POST') {
+      const sid = sessionCookie?.slice(0, sessionCookie.lastIndexOf('.'))
+      if (isAuthenticated && sid) this.sessions.delete(sid)
+      res.writeHead(302, {
+        'Set-Cookie': `mcph_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${
+          req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''
+        }`,
+        Location: '/login',
+      })
+      res.end()
+      return
+    }
+
+    if (!isAuthenticated) {
+      res.writeHead(302, { Location: '/login' })
+      res.end()
+      return
+    }
+
+    if (pathname === '/' && method === 'GET') {
+      const csrf = this.csrfForSession(sessionCookie ?? '')
+      const pendingApprovals = this.db
+        .prepare('SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC')
+        .all('pending')
+      const recentCalls = this.db
+        .prepare('SELECT * FROM calls ORDER BY started_at DESC LIMIT 20')
+        .all()
+      const recentAudit = this.db.prepare('SELECT * FROM audit ORDER BY ts DESC LIMIT 20').all()
+      const sessions = this.db.prepare('SELECT * FROM mcp_sessions WHERE closed_at IS NULL').all()
+      const families = this.db
+        .prepare('SELECT * FROM oauth_families WHERE revoked_at IS NULL ORDER BY created_at DESC')
+        .all()
+      const jobs = this.jobs.list()
+
+      const html = renderDashboardPage({
+        csrfToken: csrf,
+        pendingConsents: this.oauth.listPendingConsents(),
+        pendingApprovals,
+        recentCalls,
+        recentAudit,
+        sessions,
+        families,
+        jobs,
+      })
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...HTML_SECURITY_HEADERS })
+      res.end(html)
+      return
+    }
+
+    if (pathname === '/api/state' && method === 'GET') {
+      const pendingApprovals = this.db
+        .prepare('SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC')
+        .all('pending')
+      const recentCalls = this.db
+        .prepare('SELECT * FROM calls ORDER BY started_at DESC LIMIT 20')
+        .all()
+      const recentAudit = this.db.prepare('SELECT * FROM audit ORDER BY ts DESC LIMIT 20').all()
+      const sessions = this.db.prepare('SELECT * FROM mcp_sessions WHERE closed_at IS NULL').all()
+      const families = this.db
+        .prepare('SELECT * FROM oauth_families WHERE revoked_at IS NULL ORDER BY created_at DESC')
+        .all()
+      const jobs = this.jobs.list()
+
+      const pendingConsents = this.oauth.listPendingConsents()
+
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          pendingApprovals,
+          pendingConsents,
+          recentCalls,
+          recentAudit,
+          sessions,
+          families,
+          jobs,
+        }),
+      )
+      return
+    }
+
+    if (pathname === '/api/events' && method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      })
+      res.write(': connected\n\n')
+
+      const unsubscribe = this.gate.subscribeApprovals((event) => {
+        res.write(`data: ${JSON.stringify(event)}\n\n`)
+      })
+
+      const timer = setInterval(() => {
+        res.write(': keepalive\n\n')
+      }, 15000)
+
+      req.on('close', () => {
+        clearInterval(timer)
+        unsubscribe()
+      })
+      return
+    }
+
+    let postBody: Record<string, string> = {}
+    if (method === 'POST') {
+      postBody = await this.parseBody(req)
+      const csrfHeader =
+        typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : undefined
+      const csrfBody = postBody['_csrf']
+      if (!this.verifyCsrfToken(csrfHeader ?? csrfBody, sessionCookie)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'INVALID_CSRF' }))
+        return
+      }
+    }
+
+    if (pathname === '/api/oauth/consent' && method === 'POST') {
+      const txId = postBody['tx_id'] ?? ''
+      const decision = postBody['decision']
+      if (decision !== 'approve' && decision !== 'deny') {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'INVALID_DECISION' }))
+        return
+      }
+      const result = this.oauth.decideConsent(txId, decision, 'admin')
+      if (req.headers['accept']?.includes('application/json')) {
+        const status = result === 'ok' ? 200 : result === 'not_found' ? 404 : 409
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify(result === 'ok' ? { success: true } : { error: result.toUpperCase() }),
+        )
+      } else {
+        res.writeHead(302, { Location: '/' })
+        res.end()
+      }
+      return
+    }
+
+    const approvalMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/(approve|deny)$/)
+    if (approvalMatch && method === 'POST') {
+      const approvalId = approvalMatch[1]
+      const action = approvalMatch[2] === 'approve' ? 'approved' : 'denied'
+      if (approvalId) {
+        this.gate.resolveApproval(approvalId, action, 'admin')
+        if (req.headers['accept']?.includes('application/json')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ success: true }))
+        } else {
+          res.writeHead(302, { Location: '/' })
+          res.end()
+        }
+        return
+      }
+    }
+
+    const familyRevokeMatch = pathname.match(/^\/api\/families\/([^/]+)\/revoke$/)
+    if (familyRevokeMatch && method === 'POST') {
+      const familyId = familyRevokeMatch[1]
+      if (familyId) {
+        this.oauth.revokeFamily(familyId, 'admin')
+        res.writeHead(302, { Location: '/' })
+        res.end()
+        return
+      }
+    }
+
+    if (pathname === '/api/jobs/kill-all' && method === 'POST') {
+      await this.jobs.dispose()
+      res.writeHead(302, { Location: '/' })
+      res.end()
+      return
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain' })
+    res.end('Not Found')
+  }
+}

@@ -1,0 +1,869 @@
+/**
+ * Turbo mode risk classifier and hard self-protection denylist for mcph.
+ */
+
+import { realpathSync } from 'node:fs'
+import { basename, resolve } from 'node:path'
+import { parsePatch } from '../fs/patch-parse.ts'
+import type { PolicyDecision } from '../types.ts'
+
+export interface PolicyConsequences {
+  readonly summary: string
+  readonly affectedPaths: readonly string[]
+  readonly reversible: boolean
+  readonly category: 'read' | 'write' | 'delete' | 'exec' | 'network' | 'secret' | 'system'
+}
+
+export interface PolicyClassification extends PolicyDecision {
+  readonly consequences: PolicyConsequences
+}
+
+export interface ClassifyRiskOptions {
+  readonly dataDir?: string
+  readonly cwd?: string
+}
+
+function expandEnvVars(input: string): string {
+  let res = input.replace(/%([^%]+)%/g, (_, name) => {
+    const val =
+      process.env[name] ?? process.env[name.toUpperCase()] ?? process.env[name.toLowerCase()]
+    return val !== undefined ? val : `%${name}%`
+  })
+  res = res.replace(
+    /(?:\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}|\$env:([A-Za-z_][A-Za-z0-9_]*))/gi,
+    (_, v1, v2) => {
+      const name = v1 ?? v2
+      if (!name) return _
+      const val =
+        process.env[name] ?? process.env[name.toUpperCase()] ?? process.env[name.toLowerCase()]
+      return val !== undefined ? val : _
+    },
+  )
+  return res
+}
+
+function normalizePathCandidate(raw: string, cwd?: string): string {
+  let cleaned = raw.trim()
+  cleaned = cleaned.replace(/^[\\/]{2}\?[\\/]/, '')
+  cleaned = expandEnvVars(cleaned)
+
+  let resolved = cleaned
+  if (!resolved.match(/^[a-z]:[\\/]/i) && !resolved.startsWith('/') && !resolved.startsWith('\\')) {
+    resolved = resolve(cwd ?? process.cwd(), cleaned)
+  } else {
+    resolved = resolve(resolved)
+  }
+
+  try {
+    resolved = realpathSync.native(resolved)
+  } catch {}
+
+  return resolved.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+/**
+ * mcph's own checkout (the directory holding src/, native/, package.json). Editing mcph itself
+ * must be done outside mcph; the agent may not rewrite the gate it runs under.
+ */
+const INSTALL_DIR = resolve(import.meta.dirname, '..', '..')
+const INSTALL_PREFIX = normalizePathCandidate(INSTALL_DIR)
+
+/**
+ * Builds the set of protected prefix paths.
+ */
+export function buildProtectedPrefixes(extraDataDir?: string): readonly string[] {
+  const prefixes = new Set<string>()
+  const localAppData = process.env.LOCALAPPDATA
+  const programData = process.env.ProgramData ?? process.env.PROGRAMDATA ?? 'C:\\ProgramData'
+
+  if (localAppData) {
+    prefixes.add(normalizePathCandidate(`${localAppData}/mcph`))
+    prefixes.add(normalizePathCandidate(`${localAppData}/mcpharness`))
+    prefixes.add(normalizePathCandidate(`${localAppData}/tailscale`))
+  }
+  prefixes.add(normalizePathCandidate(`${programData}/tailscale`))
+  prefixes.add(INSTALL_PREFIX)
+
+  if (extraDataDir) {
+    prefixes.add(normalizePathCandidate(extraDataDir))
+  }
+
+  return [...prefixes]
+}
+
+/**
+ * Bare words like `npm` or `echo` in a command are not paths; resolving them against cwd would
+ * falsely place them inside the install dir. Relative paths count only with an explicit cwd.
+ */
+function isExplicitPathCandidate(cand: string, cwd?: string): boolean {
+  const expanded = expandEnvVars(cand.trim())
+  if (/^(?:[a-z]:[\\/]|[\\/])/i.test(expanded)) return true
+  return cwd !== undefined && /[\\/]/.test(expanded)
+}
+
+function matchesPrefixBoundary(candidate: string, protectedPrefix: string): boolean {
+  if (!protectedPrefix) return false
+  return candidate === protectedPrefix || candidate.startsWith(`${protectedPrefix}/`)
+}
+
+const UNEXPANDED_PROTECTED_RE =
+  /(?:%localappdata%|\$env:localappdata|\$\{env:localappdata\}|%programdata%|\$env:programdata|\$\{env:programdata\}|[\\/]appdata[\\/]local)[\\/]+(?:mcph|tailscale)(?=$|[\\/\s"'`;|&()[\]{},])|(?:^|[\s"'`=:([,{])(?:[a-z]:[\\/]+|[\\/]+)programdata[\\/]+tailscale(?=$|[\\/\s"'`;|&()[\]{},])/i
+
+/**
+ * Checks whether a resolved path or command string targets the hard self-protection denylist.
+ */
+export function isSelfProtected(target: string, extraDataDir?: string, cwd?: string): boolean {
+  if (!target) return false
+  if (UNEXPANDED_PROTECTED_RE.test(target)) return true
+
+  const prefixes = buildProtectedPrefixes(extraDataDir)
+  const candidates = [target, ...target.split(/[\s"'`=|;&<>()[\]{},]+/).filter(Boolean)]
+
+  for (const cand of candidates) {
+    const normalized = normalizePathCandidate(cand, cwd)
+    const explicit = isExplicitPathCandidate(cand, cwd)
+    for (const prefix of prefixes) {
+      if (prefix === INSTALL_PREFIX && !explicit) continue
+      if (matchesPrefixBoundary(normalized, prefix) || normalized.includes(prefix)) {
+        const idx = normalized.indexOf(prefix)
+        const after = normalized[idx + prefix.length]
+        if (after === undefined || '/\\ "\'`;|&()[]{},'.includes(after)) {
+          return true
+        }
+      }
+    }
+  }
+
+  return false
+}
+
+function isSecretFile(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').toLowerCase()
+  const base = basename(filePath).toLowerCase()
+  if (
+    base.startsWith('.env') &&
+    base !== '.env.example' &&
+    base !== '.env.sample' &&
+    base !== '.env.template'
+  ) {
+    return true
+  }
+  if (
+    base.endsWith('.pem') ||
+    base.endsWith('.key') ||
+    base.endsWith('.pfx') ||
+    base.endsWith('.p12') ||
+    base.endsWith('.kdbx')
+  ) {
+    return true
+  }
+  if (
+    base.startsWith('id_rsa') ||
+    base.startsWith('id_ed25519') ||
+    base.startsWith('id_ecdsa') ||
+    base === '.npmrc' ||
+    base === '.pypirc' ||
+    base === '.netrc' ||
+    base === 'login data' ||
+    base === 'cookies' ||
+    base === 'web data' ||
+    base === 'key4.db' ||
+    base === 'logins.json'
+  ) {
+    return true
+  }
+  if (
+    norm.endsWith('/.aws/credentials') ||
+    norm.endsWith('/.kube/config') ||
+    norm.endsWith('/windows/system32/config/sam') ||
+    norm.endsWith('/windows/system32/config/security')
+  ) {
+    return true
+  }
+  return false
+}
+
+function containsSecretFile(paths: readonly string[]): boolean {
+  return paths.some((p) => isSecretFile(p))
+}
+
+const RECURSIVE_DELETE_CMD_RE =
+  /(?:\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive\b)|\bremove-item\b[^;\n|]*-recurse\b|\brd\s+\/s\b|\brmdir\s+\/s\b|\bdel\s+(?:\/f\s+\/s|\/s\s+\/f)\b)/i
+
+const DANGEROUS_DELETE_TARGET_RE =
+  /(?:^|\s|["'])(?:[a-z]:[\\/]+(?=$|\s|["'])|\/(?=$|\s|["'*])|\/\*|\$home\b|%userprofile%|\$env:userprofile|~(?:[\\/]|$|\s)|(?:\.\.[\\/]|^\.\.$)|\.git(?:[\\/]|$|\s)|\.[\\/]*\*?(?=$|\s|["']))/i
+
+const DISK_SHADOW_WIPE_RE =
+  /(?:\bformat-volume\b|\bdiskpart\b|\bcipher\s+\/w\b|\bvssadmin\s+delete\s+shadows\b)/i
+
+const GIT_DESTRUCTION_RE =
+  /(?:\bgit(?:\s+(?:-[a-zA-Z0-9]+(?:\s+[^\s;|&]+)?|--[a-zA-Z0-9-]+(?:=[^\s;|&]+)?))*\s+(?:reset\s+--hard\b|clean\s+-(?:[a-z]*f[a-z]*d|[a-z]*d[a-z]*f)[a-z]*\b|push\b[^\n;|&]*(?:\s--force(?:-with-lease)?(?=\s|$)|\s-f(?=\s|$))|checkout\s+--\s+\.(?=$|\s)|restore\s+\.(?=$|\s)))/i
+
+const OS_TAMPERING_RE =
+  /(?:\bbcdedit\b|\breg\s+delete\b|\bsc(?:\.exe)?\s+(?:delete|stop)\b|\bnet\s+(?:user|localgroup)\b|\bset-mppreference\b|\bshutdown\b|\bstop-computer\b|\brestart-computer\b|\bwsl\s+--unregister\b)/i
+
+const REMOTE_PIPE_OR_CREDS_RE =
+  /(?:(?:iwr|invoke-webrequest|irm|invoke-restmethod|curl|wget)\b[^\n|]*\|\s*(?:iex|invoke-expression|sh|bash)\b|~\/\.ssh\/id_|\\\.ssh\\id_|(?:chrome|edge|user\s+data)[\\/].*(?:login\s+data|cookies)|\bcmdkey\b|\bsekurlsa\b)/i
+
+function decodePowerShellEncodedCommand(cmd: string): { decoded?: string; error?: boolean } {
+  const encMatch = cmd.match(
+    /(?:^|\s)-(?:e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)\s+([A-Za-z0-9+/=]+)/i,
+  )
+  if (!encMatch) return {}
+  const b64 = encMatch[1]
+  if (!b64) return {}
+  try {
+    const buf = Buffer.from(b64, 'base64')
+    const decoded = buf.toString('utf16le')
+    return { decoded }
+  } catch {
+    return { error: true }
+  }
+}
+
+/** Single-line, length-capped excerpt of matched text for human-readable reasons. */
+function clipForReason(text: string, max = 80): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat
+}
+
+function isRecklessSegment(segment: string, cwd?: string, extraDataDir?: string): boolean {
+  if (isSelfProtected(segment, extraDataDir, cwd)) return true
+  if (/[``^]/.test(segment)) {
+    const deobf = segment.replace(/[`^]/g, '')
+    if (deobf !== segment) {
+      if (isSelfProtected(deobf, extraDataDir, cwd)) return true
+      const deobfEnc = decodePowerShellEncodedCommand(deobf)
+      if (deobfEnc.decoded && isSelfProtected(deobfEnc.decoded, extraDataDir, cwd)) return true
+      if (isRecklessSegment(deobf, cwd, extraDataDir)) return true
+    }
+  }
+  if (/[``^]/.test(segment) && /(?:-encodedcommand|-enc|-e)/i.test(segment)) return true
+  if (DISK_SHADOW_WIPE_RE.test(segment)) return true
+  if (RECURSIVE_DELETE_CMD_RE.test(segment) && DANGEROUS_DELETE_TARGET_RE.test(segment)) return true
+
+  if (GIT_DESTRUCTION_RE.test(segment)) {
+    if (/\bgit\s+push\b[^\n;|&]*--force-with-lease\b/i.test(segment)) {
+    } else {
+      return true
+    }
+  }
+
+  if (OS_TAMPERING_RE.test(segment)) return true
+  if (REMOTE_PIPE_OR_CREDS_RE.test(segment)) return true
+
+  const encoded = decodePowerShellEncodedCommand(segment)
+  if (encoded.error) return true
+  if (encoded.decoded && isRecklessSegment(encoded.decoded, cwd, extraDataDir)) {
+    return true
+  }
+
+  return false
+}
+
+function splitCommandPipelines(cmd: string): readonly string[] {
+  return cmd
+    .split(/&&|\|\||;|\n|\r/g)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function splitPipelineSegments(pipeline: string): readonly string[] {
+  return pipeline
+    .split(/\|/g)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+/**
+ * Classifies the risk and policy action for a tool call under Turbo mode.
+ */
+export function classifyRisk(
+  tool: string,
+  args: Record<string, unknown>,
+  targetPaths: readonly string[] = [],
+  options?: ClassifyRiskOptions,
+): PolicyClassification {
+  const dataDir = options?.dataDir
+  const cwd = options?.cwd
+
+  const allPaths: string[] = [...targetPaths]
+  if (typeof args.path === 'string') allPaths.push(args.path)
+  if (typeof args.file === 'string') allPaths.push(args.file)
+  if (typeof args.target === 'string' && !/^https?:\/\//i.test(args.target.trim())) {
+    allPaths.push(args.target)
+  }
+  if (typeof args.cwd === 'string' && args.cwd.trim() !== '') {
+    allPaths.push(args.cwd)
+  }
+  for (const listKey of ['files', 'ops', 'writes'] as const) {
+    const arr = args[listKey]
+    if (Array.isArray(arr)) {
+      for (const f of arr) {
+        if (typeof f === 'string') allPaths.push(f)
+        else if (
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as { path?: unknown }).path === 'string'
+        ) {
+          allPaths.push((f as { path: string }).path)
+        }
+      }
+    }
+  }
+
+  for (const p of allPaths) {
+    if (isSelfProtected(p, dataDir, cwd)) {
+      return {
+        tier: 'T3',
+        action: 'deny',
+        reason: `Access denied to self-protected path: ${p}`,
+        consequences: {
+          summary: `Denied access to self-protected path ${p}`,
+          affectedPaths: [p],
+          reversible: false,
+          category: 'system',
+        },
+      }
+    }
+  }
+
+  const lowerTool = tool.toLowerCase()
+
+  const KNOWN_TOOLS = new Set([
+    'code_query',
+    'code_patch',
+    'exec',
+    'execute_code',
+    'artifact',
+    'look',
+    'browser',
+    'desktop',
+    'host',
+    'workflow',
+  ])
+  if (!KNOWN_TOOLS.has(lowerTool)) {
+    return {
+      tier: 'T3',
+      action: 'deny',
+      reason: `Unknown tool '${tool}' denied by default policy`,
+      consequences: {
+        summary: `Denied unknown tool ${tool}`,
+        affectedPaths: allPaths,
+        reversible: false,
+        category: 'system',
+      },
+    }
+  }
+
+  if (lowerTool === 'look' || lowerTool === 'browser') {
+    return {
+      tier: 'T0',
+      action: 'allow',
+      reason: 'Turbo mode allows inspect/UI tools',
+      consequences: {
+        summary: `Executed read-only inspect/UI tool ${tool}`,
+        affectedPaths: allPaths,
+        reversible: true,
+        category: 'read',
+      },
+    }
+  }
+
+  if (lowerTool === 'desktop') {
+    const desktopAction = typeof args.action === 'string' ? args.action : ''
+    if (desktopAction === 'clipboard_get') {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Reading system clipboard requires approval to protect copied secrets',
+        consequences: {
+          summary: 'Read Windows system clipboard contents',
+          affectedPaths: [],
+          reversible: true,
+          category: 'secret',
+        },
+      }
+    }
+    return {
+      tier: 'T0',
+      action: 'allow',
+      reason: 'Turbo mode allows inspect/UI tools',
+      consequences: {
+        summary: `Executed read-only inspect/UI tool ${tool}`,
+        affectedPaths: allPaths,
+        reversible: true,
+        category: 'read',
+      },
+    }
+  }
+
+  if (lowerTool === 'workflow') {
+    if (args.action === 'exit_plan_mode' && args.require_approval === true) {
+      const planText = typeof args.plan === 'string' ? args.plan : ''
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Plan approval requested before exiting Plan Mode',
+        consequences: {
+          summary: `[Approve Plan] ${planText.slice(0, 140)}`,
+          affectedPaths: [],
+          reversible: true,
+          category: 'system',
+        },
+      }
+    }
+    return {
+      tier: 'T0',
+      action: 'allow',
+      reason: 'Workflow state/skill operation allowed',
+      consequences: {
+        summary: `Workflow ${String(args.action ?? 'status')}`,
+        affectedPaths: [],
+        reversible: true,
+        category: 'read',
+      },
+    }
+  }
+
+  if (lowerTool === 'host') {
+    const hostAction = typeof args.action === 'string' ? args.action : ''
+    if (hostAction === 'clipboard_read') {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Reading system clipboard requires approval to protect copied secrets',
+        consequences: {
+          summary: 'Read Windows system clipboard contents',
+          affectedPaths: [],
+          reversible: true,
+          category: 'secret',
+        },
+      }
+    }
+    if (containsSecretFile(allPaths)) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Targeting secret file requires approval',
+        consequences: {
+          summary: `Inspecting or opening secret file in ${allPaths.join(', ')}`,
+          affectedPaths: allPaths,
+          reversible: true,
+          category: 'secret',
+        },
+      }
+    }
+    if (hostAction === 'clipboard_write' || hostAction === 'open_path') {
+      return {
+        tier: 'T1',
+        action: 'allow',
+        reason: `Turbo mode allows host ${hostAction}`,
+        consequences: {
+          summary: `Executed host ${hostAction}`,
+          affectedPaths: allPaths,
+          reversible: true,
+          category: 'write',
+        },
+      }
+    }
+    return {
+      tier: 'T0',
+      action: 'allow',
+      reason: 'Turbo mode allows host read/diagnostic action',
+      consequences: {
+        summary: `Executed host ${hostAction || 'query'}`,
+        affectedPaths: allPaths,
+        reversible: true,
+        category: 'read',
+      },
+    }
+  }
+
+  if (lowerTool === 'artifact') {
+    if (containsSecretFile(allPaths)) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Artifact URL targeting secret file requires approval',
+        consequences: {
+          summary: `Minting artifact URL for secret file in ${allPaths.join(', ')}`,
+          affectedPaths: allPaths,
+          reversible: false,
+          category: 'secret',
+        },
+      }
+    }
+    const touchesGit = allPaths.some((p) => {
+      const norm = p.replace(/\\/g, '/').toLowerCase()
+      return norm.includes('/.git/hooks/') || norm.includes('/.git/config')
+    })
+    if (touchesGit) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Artifact upload targeting .git/hooks or .git/config requires approval',
+        consequences: {
+          summary: 'Minting artifact URL for git hooks/config',
+          affectedPaths: allPaths,
+          reversible: false,
+          category: 'write',
+        },
+      }
+    }
+    return {
+      tier: 'T1',
+      action: 'allow',
+      reason: 'Turbo mode allows workspace-scoped artifact URL',
+      consequences: {
+        summary: 'Minted capability-signed artifact URL',
+        affectedPaths: allPaths,
+        reversible: true,
+        category: 'write',
+      },
+    }
+  }
+
+  if (lowerTool === 'execute_code') {
+    return {
+      tier: 'T1',
+      action: 'allow',
+      reason:
+        'Code mode executes inside node --permission isolate and enforces policy per inner tool call',
+      consequences: {
+        summary: 'Execute sandboxed TypeScript Code Mode script',
+        affectedPaths: [],
+        reversible: true,
+        category: 'exec',
+      },
+    }
+  }
+
+  if (lowerTool === 'code_query') {
+    const isSecret = containsSecretFile(allPaths)
+    if (isSecret) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Targeting secret file requires approval',
+        consequences: {
+          summary: `Querying secret file in ${allPaths.join(', ')}`,
+          affectedPaths: allPaths,
+          reversible: true,
+          category: 'secret',
+        },
+      }
+    }
+    return {
+      tier: 'T0',
+      action: 'allow',
+      reason: 'Turbo mode allows code query',
+      consequences: {
+        summary: `Executed code query`,
+        affectedPaths: allPaths,
+        reversible: true,
+        category: 'read',
+      },
+    }
+  }
+
+  if (lowerTool === 'code_patch') {
+    const patchPaths: string[] = []
+    let totalDeletesOrMoves = 0
+    let malformedPatchError: string | null = null
+
+    const patchStr = typeof args.patch === 'string' ? args.patch : ''
+    if (patchStr) {
+      if (isSelfProtected(patchStr, dataDir)) {
+        return {
+          tier: 'T3',
+          action: 'deny',
+          reason: 'Code patch references self-protected path',
+          consequences: {
+            summary: `Denied patch referencing self-protected path`,
+            affectedPaths: allPaths,
+            reversible: false,
+            category: 'system',
+          },
+        }
+      }
+      try {
+        const operations = parsePatch(patchStr)
+        for (const op of operations) {
+          patchPaths.push(op.path)
+          if (op.kind === 'update' && op.moveTo) patchPaths.push(op.moveTo)
+          if (op.kind === 'delete' || (op.kind === 'update' && Boolean(op.moveTo))) {
+            totalDeletesOrMoves++
+          }
+        }
+      } catch (err) {
+        for (const line of patchStr.split(/\r?\n/)) {
+          const codexHeader = line.match(
+            /^\*\*\* (Add File|Update File|Delete File|Move to):\s*(.+)$/,
+          )
+          if (codexHeader) {
+            const kind = codexHeader[1]
+            const target = codexHeader[2]?.trim()
+            if (target) patchPaths.push(target)
+            if (kind === 'Delete File' || kind === 'Move to') totalDeletesOrMoves++
+            continue
+          }
+          const unifiedHeader = line.match(/^(?:---|\+\+\+)\s+(?:[ab]\/)?([^\t\r\n]+)$/)
+          if (unifiedHeader?.[1] && unifiedHeader[1] !== '/dev/null') {
+            patchPaths.push(unifiedHeader[1].trim())
+          }
+        }
+        if (patchStr.includes('*** Begin Patch')) {
+          malformedPatchError = err instanceof Error ? err.message : String(err)
+        }
+      }
+    }
+
+    if (Array.isArray(args.deletes)) {
+      totalDeletesOrMoves = Math.max(totalDeletesOrMoves, args.deletes.length)
+      for (const d of args.deletes) {
+        if (typeof d === 'string') patchPaths.push(d)
+      }
+    }
+
+    const combinedPaths = [...allPaths, ...patchPaths]
+
+    for (const p of combinedPaths) {
+      if (isSelfProtected(p, dataDir, cwd)) {
+        return {
+          tier: 'T3',
+          action: 'deny',
+          reason: `Code patch targets self-protected path: ${p}`,
+          consequences: {
+            summary: `Denied patch targeting self-protected path ${p}`,
+            affectedPaths: [p],
+            reversible: false,
+            category: 'system',
+          },
+        }
+      }
+    }
+
+    if (malformedPatchError !== null) {
+      return {
+        tier: 'T1',
+        action: 'deny',
+        reason: `Malformed patch: ${malformedPatchError}. Use *** Begin Patch / *** Add File: <path> (every content line prefixed with +) / *** Update File: <path> with @@ hunks / *** End Patch.`,
+        consequences: {
+          summary: 'Rejected unparseable patch (nothing applied)',
+          affectedPaths: combinedPaths,
+          reversible: true,
+          category: 'write',
+        },
+      }
+    }
+
+    const touchesGitHooksOrConfig =
+      combinedPaths.some((p) => {
+        const norm = p.replace(/\\/g, '/').toLowerCase()
+        return (
+          norm.includes('/.git/hooks/') ||
+          norm.startsWith('.git/hooks/') ||
+          norm.includes('/.git/config')
+        )
+      }) || /(?:^|[\s/\\*])\.git[\\/](?:hooks|config)[\\/]/i.test(patchStr)
+
+    if (touchesGitHooksOrConfig) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Modifying .git/hooks/* or .git/config requires approval',
+        consequences: {
+          summary: `Patch modifies git hooks/config`,
+          affectedPaths: combinedPaths,
+          reversible: false,
+          category: 'write',
+        },
+      }
+    }
+
+    if (totalDeletesOrMoves > 10) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: `Deleting/moving ${totalDeletesOrMoves} files exceeds threshold of 10`,
+        consequences: {
+          summary: `Patch deletes or moves ${totalDeletesOrMoves} files`,
+          affectedPaths: combinedPaths,
+          reversible: false,
+          category: 'delete',
+        },
+      }
+    }
+
+    if (containsSecretFile(combinedPaths)) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Patching secret file requires approval',
+        consequences: {
+          summary: `Patching secret file in ${combinedPaths.join(', ')}`,
+          affectedPaths: combinedPaths,
+          reversible: true,
+          category: 'secret',
+        },
+      }
+    }
+
+    return {
+      tier: 'T1',
+      action: 'allow',
+      reason: 'Turbo mode allows code patch',
+      consequences: {
+        summary: `Applied code patch affecting ${combinedPaths.length} paths`,
+        affectedPaths: combinedPaths,
+        reversible: true,
+        category: 'write',
+      },
+    }
+  }
+
+  if (lowerTool === 'exec') {
+    const execCwd = typeof args.cwd === 'string' && args.cwd.trim() !== '' ? args.cwd : cwd
+    const rawCmd = args.command ?? args.cmd ?? args.script ?? ''
+    const cmd = typeof rawCmd === 'string' ? rawCmd : String(rawCmd)
+    const batchCmds = Array.isArray(args.commands)
+      ? args.commands.filter((c): c is string => typeof c === 'string').join('\n')
+      : ''
+    const stdin = typeof args.stdin === 'string' ? args.stdin : ''
+    const fullExecText = `${cmd}\n${batchCmds}\n${stdin}`
+
+    let firstAsk: PolicyClassification | null = null
+    const noteAsk = (reason: string, summary: string): void => {
+      firstAsk ??= {
+        tier: 'T2',
+        action: 'ask',
+        reason,
+        consequences: {
+          summary,
+          affectedPaths: allPaths,
+          reversible: false,
+          category: 'exec',
+        },
+      }
+    }
+    const pipelines = splitCommandPipelines(fullExecText)
+    for (const pipeline of pipelines) {
+      const pipelineEncoded = decodePowerShellEncodedCommand(pipeline)
+      if (
+        isSelfProtected(pipeline, dataDir, execCwd) ||
+        (pipelineEncoded.decoded
+          ? isSelfProtected(pipelineEncoded.decoded, dataDir, execCwd)
+          : false)
+      ) {
+        return {
+          tier: 'T3',
+          action: 'deny',
+          reason: 'Access denied: command targets self-protected path',
+          consequences: {
+            summary: 'Denied command targeting self-protected path',
+            affectedPaths: allPaths,
+            reversible: false,
+            category: 'system',
+          },
+        }
+      }
+
+      if (REMOTE_PIPE_OR_CREDS_RE.test(pipeline)) {
+        noteAsk(
+          `Command pipeline matches reckless or credential pattern requiring approval: ${pipeline}`,
+          'Executed command with reckless pipeline pattern',
+        )
+      }
+
+      for (const segment of splitPipelineSegments(pipeline)) {
+        const encoded = decodePowerShellEncodedCommand(segment)
+        if (
+          isSelfProtected(segment, dataDir, execCwd) ||
+          (encoded.decoded && isSelfProtected(encoded.decoded, dataDir, execCwd))
+        ) {
+          return {
+            tier: 'T3',
+            action: 'deny',
+            reason: 'Access denied: encoded command targets self-protected path',
+            consequences: {
+              summary: 'Denied encoded command targeting self-protected path',
+              affectedPaths: allPaths,
+              reversible: false,
+              category: 'system',
+            },
+          }
+        }
+        if (isRecklessSegment(segment, execCwd, dataDir)) {
+          noteAsk(
+            `Command segment matches reckless or destructive pattern requiring approval: ${clipForReason(segment)}`,
+            'Executed command with reckless pattern in segment',
+          )
+        }
+      }
+    }
+    if (firstAsk) return firstAsk
+
+    const execTokensSet = new Set<string>()
+    for (const token of fullExecText.split(/["'`=;|&<>()\r\n]+/)) {
+      if (token.trim()) execTokensSet.add(token.trim())
+    }
+    for (const token of fullExecText.split(/[\s"'`=;|&<>()[\]{},]+/)) {
+      if (token.trim()) execTokensSet.add(token.trim())
+    }
+    const execTokens = [...execTokensSet]
+    const secretPatternMatch =
+      /(?:^|[\s"'`\\/])(?:login\s+data|web\s+data)(?=$|[\s"'`;|&<>()[\]{},])/i.test(fullExecText)
+    if (containsSecretFile(allPaths) || containsSecretFile(execTokens) || secretPatternMatch) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Executing against secret file requires approval',
+        consequences: {
+          summary: `Executing against secret file`,
+          affectedPaths: allPaths,
+          reversible: true,
+          category: 'secret',
+        },
+      }
+    }
+
+    if (args.elevated === true) {
+      return {
+        tier: 'T2',
+        action: 'ask',
+        reason: 'Administrator UAC elevation requires explicit approval',
+        consequences: {
+          summary: `[Admin UAC Elevation] ${cmd.slice(0, 120)}`,
+          affectedPaths: allPaths,
+          reversible: false,
+          category: 'system',
+        },
+      }
+    }
+
+    return {
+      tier: 'T1',
+      action: 'allow',
+      reason: 'Turbo mode allows safe execution',
+      consequences: {
+        summary: `Executed command safely`,
+        affectedPaths: allPaths,
+        reversible: true,
+        category: 'exec',
+      },
+    }
+  }
+
+  return {
+    tier: 'T1',
+    action: 'allow',
+    reason: 'Turbo mode default allow',
+    consequences: {
+      summary: `Executed tool ${tool}`,
+      affectedPaths: allPaths,
+      reversible: true,
+      category: 'write',
+    },
+  }
+}

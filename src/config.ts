@@ -1,0 +1,206 @@
+/**
+ * Configuration loader and environment variable expansion for mcph.
+ */
+
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { HarnessError } from './errors.ts'
+import type { McphConfig, PolicyMode, StaticClientConfig } from './types.ts'
+
+function expandWinEnv(value: string): string {
+  return value.replace(/%([^%]+)%/g, (_, key: string) => {
+    const found = process.env[key]
+    if (!found) {
+      throw new HarnessError(`Missing environment variable %${key}%`, 'INTERNAL')
+    }
+    return found
+  })
+}
+
+function defaultDataDir(): string {
+  const localAppData = process.env.LOCALAPPDATA
+  if (!localAppData) {
+    throw new HarnessError('LOCALAPPDATA environment variable is not set', 'INTERNAL')
+  }
+  return join(localAppData, 'mcpharness')
+}
+
+function detectFixedDriveRoots(): readonly string[] {
+  const roots: string[] = []
+  for (let code = 67; code <= 90; code++) {
+    const drive = `${String.fromCharCode(code)}:\\`
+    try {
+      if (existsSync(drive)) {
+        roots.push(realpathSync.native(drive))
+      }
+    } catch {}
+  }
+  return roots.length > 0 ? roots : [realpathSync.native(process.cwd())]
+}
+
+function parseRoots(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new HarnessError('config.roots must be a non-empty array of directories', 'INVALID_ARGS')
+  }
+  if (raw.length === 1 && raw[0] === '*') {
+    return detectFixedDriveRoots()
+  }
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim() === '') {
+      throw new HarnessError('Each root in config.roots must be a non-empty string', 'INVALID_ARGS')
+    }
+    const expanded = resolve(expandWinEnv(item))
+    if (!existsSync(expanded)) {
+      throw new HarnessError(`Configured root does not exist: ${expanded}`, 'FS_NOT_FOUND')
+    }
+    out.push(realpathSync.native(expanded))
+  }
+  return out
+}
+
+function parsePort(raw: unknown, fallback: number, name: string): number {
+  if (raw === undefined) return fallback
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1024 || raw > 65535) {
+    throw new HarnessError(`Invalid port for ${name}`, 'INVALID_ARGS')
+  }
+  return raw
+}
+
+function parsePolicyMode(raw: unknown): PolicyMode {
+  if (raw === undefined) return 'strict'
+  if (raw === 'turbo' || raw === 'strict') return raw
+  throw new HarnessError(`Invalid policyMode: ${String(raw)}`, 'INVALID_ARGS')
+}
+
+function parseStaticClients(raw: unknown): readonly StaticClientConfig[] {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) {
+    throw new HarnessError('config.staticClients must be an array', 'INVALID_ARGS')
+  }
+  return raw as StaticClientConfig[]
+}
+
+function detectTailscaleHostname(): string | undefined {
+  const tsExe = 'C:\\Program Files\\Tailscale\\tailscale.exe'
+  if (!existsSync(tsExe)) return undefined
+  try {
+    const out = execFileSync(tsExe, ['status', '--json'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      windowsHide: true,
+    })
+    const parsed = JSON.parse(out) as { Self?: { DNSName?: string } }
+    const dns = parsed.Self?.DNSName?.replace(/\.+$/, '').trim()
+    return dns || undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Load mcph configuration from explicit path, ./mcph.config.json, or %LOCALAPPDATA%\mcpharness\config.json.
+ */
+export function loadConfig(argv: readonly string[] = process.argv.slice(2)): McphConfig {
+  const dataDirDefault = defaultDataDir()
+  const localConfigPath = join(dataDirDefault, 'config.json')
+  const repoConfigPath = resolve('mcph.config.json')
+
+  let configPath: string | undefined
+  const cfgFlagIdx = argv.indexOf('--config')
+  if (cfgFlagIdx >= 0) {
+    const val = argv[cfgFlagIdx + 1]
+    if (!val) throw new HarnessError('--config requires a path', 'INVALID_ARGS')
+    configPath = resolve(val)
+  } else if (existsSync(repoConfigPath)) {
+    configPath = repoConfigPath
+  } else if (existsSync(localConfigPath)) {
+    configPath = localConfigPath
+  }
+
+  let raw: Record<string, unknown> = {}
+  if (configPath) {
+    if (!existsSync(configPath)) {
+      throw new HarnessError(`Config file not found: ${configPath}`, 'FS_NOT_FOUND')
+    }
+    const parsed: unknown = JSON.parse(readFileSync(configPath, 'utf8'))
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new HarnessError('Config file must be a JSON object', 'INVALID_ARGS')
+    }
+    raw = parsed as Record<string, unknown>
+  }
+
+  const dataDir =
+    typeof raw.dataDir === 'string' && raw.dataDir.trim() !== ''
+      ? resolve(expandWinEnv(raw.dataDir))
+      : dataDirDefault
+
+  mkdirSync(dataDir, { recursive: true })
+  mkdirSync(join(dataDir, 'bin'), { recursive: true })
+  mkdirSync(join(dataDir, 'spill'), { recursive: true })
+  mkdirSync(join(dataDir, 'logs'), { recursive: true })
+  mkdirSync(join(dataDir, 'browser'), { recursive: true })
+
+  const fullComputerAccess = raw.fullComputerAccess === true
+  const roots =
+    raw.roots !== undefined
+      ? parseRoots(raw.roots)
+      : fullComputerAccess
+        ? detectFixedDriveRoots()
+        : [realpathSync.native(process.cwd())]
+  const rawDefaultCwd =
+    typeof raw.defaultCwd === 'string' && raw.defaultCwd.trim() !== ''
+      ? resolve(expandWinEnv(raw.defaultCwd))
+      : (roots[0] ?? process.cwd())
+  const defaultCwd = existsSync(rawDefaultCwd)
+    ? realpathSync.native(rawDefaultCwd)
+    : (roots[0] ?? realpathSync.native(process.cwd()))
+  const allowNoTailscale = argv.includes('--dev-no-tailscale') || raw.allowNoTailscale === true
+
+  const browserAllowedLocalPorts = Array.isArray(raw.browserAllowedLocalPorts)
+    ? raw.browserAllowedLocalPorts.filter(
+        (p): p is number => typeof p === 'number' && Number.isInteger(p) && p > 0 && p <= 65535,
+      )
+    : [3000, 5173, 8080]
+
+  const skillDirs = Array.isArray(raw.skillDirs)
+    ? raw.skillDirs
+        .filter((d): d is string => typeof d === 'string' && d.trim() !== '')
+        .map((d) => resolve(expandWinEnv(d)))
+    : undefined
+
+  const holdMs =
+    typeof raw.holdMs === 'number' &&
+    Number.isInteger(raw.holdMs) &&
+    raw.holdMs >= 1000 &&
+    raw.holdMs <= 55000
+      ? raw.holdMs
+      : 45000
+
+  const enableCodeMode = raw.enableCodeMode !== false
+  const tailscaleHostname =
+    typeof raw.tailscaleHostname === 'string' && raw.tailscaleHostname.trim() !== ''
+      ? raw.tailscaleHostname.trim().replace(/\.+$/, '')
+      : detectTailscaleHostname()
+
+  return {
+    roots,
+    fullComputerAccess,
+    defaultCwd,
+    publicPort: parsePort(raw.publicPort, 7801, 'publicPort'),
+    adminPort: parsePort(raw.adminPort, 7802, 'adminPort'),
+    tailnetServePort: parsePort(raw.tailnetServePort, 8443, 'tailnetServePort'),
+    policyMode: parsePolicyMode(raw.policyMode),
+    dataDir,
+    rgPath: typeof raw.rgPath === 'string' ? resolve(expandWinEnv(raw.rgPath)) : undefined,
+    browserAllowedLocalPorts,
+    staticClients: parseStaticClients(raw.staticClients),
+    allowNoTailscale,
+    devHost: typeof raw.devHost === 'string' ? raw.devHost : undefined,
+    tailscaleHostname,
+    skillDirs,
+    holdMs,
+    enableCodeMode,
+  }
+}
