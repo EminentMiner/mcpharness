@@ -172,6 +172,36 @@ export function buildElevationLauncher(ps1Path: string): {
   }
 }
 
+/**
+ * One-line hint for a failed command whose failure is a known shell pitfall, not a real error.
+ * Adapted from Chat On Steroids `exec-hints.ts` (MIT). Empty when nothing applies.
+ */
+export function failureHint(
+  shell: string,
+  command: string,
+  output: string,
+  exitCode: number | null,
+): string {
+  if (exitCode === 0 || exitCode === null) return ''
+  const program = /^\s*(?:&\s*)?["']?([\w.-]+)/.exec(command)?.[1]?.toLowerCase() ?? ''
+  if (exitCode === 1 && /^(?:rg|rg\.exe|grep|findstr|git)$/.test(program) && output.trim() === '')
+    return `Hint: exit 1 with no output from ${program} means no matches, not an error.`
+  if (shell !== 'powershell') return ''
+  if (
+    /os error 123|filename, directory name, or volume label syntax is incorrect/i.test(output) &&
+    /[*?]/.test(command)
+  )
+    return "Hint: PowerShell does not expand * or ? for native programs. Use rg -g '*.ts' <dir>, or pass (Get-ChildItem *.ts).FullName."
+  if (/is not a valid statement separator/i.test(output))
+    return 'Hint: this PowerShell has no && / ||. Use `a; if ($?) { b }`, or shell="cmd".'
+  if (
+    /\\"/.test(command) &&
+    /missing the terminator|Unexpected token|missing closing/i.test(output)
+  )
+    return 'Hint: PowerShell does not escape quotes with backslash. Use single quotes outside, double "" inside, or write a script file.'
+  return ''
+}
+
 export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefinition {
   return {
     name: 'exec',
@@ -609,6 +639,10 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
             ? `Job ${settledView.jobId} running in background (wait_s=${waitS}${waitClampNote(waitArg)}, cursor: ${pollResult.nextOffset})`
             : `Job ${settledView.jobId} settled with status '${settledView.status}' (exit code ${settledView.exitCode})`
 
+        const hint =
+          settledView.status === 'running'
+            ? ''
+            : failureHint(shell, command, pollResult.text, settledView.exitCode)
         const stageInfoText = stageHandle
           ? settledView.status === 'running'
             ? `\n\nStaged execution active with stageId: ${stageHandle.stageId}`

@@ -93,7 +93,13 @@ interface Shape {
   readonly switchTarget?: string
 }
 
-const WORKFLOW_DEPENDENT = new Set(['enter_plan_mode', 'exit_plan_mode', 'update_steps', 'resume'])
+const WORKFLOW_DEPENDENT = new Set([
+  'enter_plan_mode',
+  'exit_plan_mode',
+  'update_steps',
+  'resume',
+  'finish',
+])
 
 /** Reads the explicit locations out of a tool call's arguments. Exported for tests. */
 export function shapeOf(tool: string, args: Record<string, unknown>): Shape {

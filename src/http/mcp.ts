@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import type { HarnessDb } from '../db/db.ts'
 import { formatHarnessError, HarnessError } from '../errors.ts'
 import type { Logger } from '../log.ts'
+import { shieldToolResult } from '../retention/secrets.ts'
 import type { SkillEntry } from '../skills/skills.ts'
 import {
   discoverSkills,
@@ -472,7 +473,7 @@ export class McpHandler {
 
         const taskModePlaybook = [
           'Task Mode Playbook:',
-          '- Division of labour: you have your own web search, browser and remote computer — use them for research, public pages, downloads and heavy computation; use mcph only for what needs THIS PC (its files, local servers, apps, OS). Bring results in with `code_patch` `files` or `artifact` `upload_url` instead of redoing the work here.',
+          '- Division of labour: you have your own web search, browser and remote computer — use them for research, public pages, downloads and heavy computation; use mcph only for what needs THIS PC (its files, local servers, apps, OS). Bring results in instead of redoing the work here: text, code and patches go straight into a `code_patch` call (`files` or `patch`); only binaries or files too large for a tool call go through `artifact` `upload_url`, because uploading from your sandbox is a command the user may have to confirm.',
           '- Project & tools: call `host(action="switch_workspace")` for named projects (loads repo rules/git); prefer `host`/`code_query`/`code_patch` over shell loops; use `workflow` for Plan Mode & `load_skill`.',
           '- Skills & depth: before building, `workflow(action="find_skills", query=<the task>)` and load the top matches; when a skill offers a lookup/search tool, query it for each distinct component or pattern you build, not once; verify what you built with automated checks that exercise it end to end.',
           '- Code mode: when a task needs 3+ tool calls (read/grep many files, run checks and parse output, browser click/wait/eval loops, multi-step edits), do it in ONE `execute_code` script: `tools.<name>(args)` takes the same args as the direct tool and returns {ok,text,data,error}; failures throw (try/catch), return a small summary. e.g. `const r=await tools.run_checks({commands:["npm test"]}); return r.ok?"pass":r.text.slice(-1500)`.',
@@ -482,6 +483,7 @@ export class McpHandler {
           '- Several chats may work on this account at once: always use absolute paths and exec `cwd`; workflow takes `path`. For parallel work in ONE repo use a git worktree per task (`git worktree add <dir> -b <task>`, then switch_workspace there).',
           '- Parallel tool calls run concurrently — chain dependent steps (write then install/run) sequentially or inside one execute_code script.',
           '- Keep workflow steps current and add a `note` at milestones; the owner may switch Google accounts and resume from it in a new chat.',
+          '- Before the final answer on multi-step work, call `workflow(action="finish", note=<result>)`. If it reports open steps or failing commands, keep working instead of stopping.',
         ].join('\n')
         const repoGuidance = loadWorkspaceInstructions([cwd, process.cwd()], 2500)
         const globalRules = loadGlobalRules(undefined, GLOBAL_RULES_BUDGET)
@@ -658,7 +660,7 @@ export class McpHandler {
           .run(Date.now(), workSessionId)
 
         const wsKey = scope.workspace ? `${familyId}|${scope.workspace.toLowerCase()}` : undefined
-        const callPromise = (async () => {
+        const callPromise = (async (): Promise<ToolResult> => {
           if (scopeError !== undefined) {
             return {
               content: [{ type: 'text', text: formatHarnessError(scopeError) }],
@@ -713,7 +715,7 @@ export class McpHandler {
             if (wsKey) this.leaveCall(wsKey, effectiveSessionId)
             this.inFlightCalls.delete(dedupKey)
           }
-        })()
+        })().then(shieldToolResult)
 
         if (idempotencyKey) {
           this.inFlightCalls.set(dedupKey, callPromise)

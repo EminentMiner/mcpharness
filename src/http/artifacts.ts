@@ -17,7 +17,9 @@ import {
   type WriteStream,
 } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { dirname, extname, join } from 'node:path'
+import { basename, dirname, extname, join } from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { ensureNativeBinary } from '../../native/build.ts'
 import type { HarnessDb } from '../db/db.ts'
@@ -27,7 +29,7 @@ import type { McphConfig } from '../types.ts'
 
 const execFileAsync = promisify(execFile)
 
-export const DEFAULT_ARTIFACT_TTL_S = 300
+export const DEFAULT_ARTIFACT_TTL_S = 600
 export const MAX_ARTIFACT_TTL_S = 900
 export const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 
@@ -73,12 +75,39 @@ function hashTicket(ticket: string): string {
   return createHash('sha256').update(ticket, 'utf8').digest('hex')
 }
 
-/** Only image types get a real media type (so browsers and viewers render them); all else stays opaque. */
+/** GETs one download link may serve: fetchers (ChatGPT's especially) hit a link several times. */
+const DOWNLOAD_USES = 10
+const MAX_FILE_REDIRECTS = 3
+
+/** Inert types only (served as attachments, nosniff); anything that could run in a page stays opaque. */
+const CONTENT_TYPES: Readonly<Record<string, string>> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+  '.zip': 'application/zip',
+  '.gz': 'application/gzip',
+}
 function contentTypeFor(path: string): string {
-  const ext = extname(path).toLowerCase()
-  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg'
-  if (ext === '.png') return 'image/png'
-  return 'application/octet-stream'
+  return CONTENT_TYPES[extname(path).toLowerCase()] ?? 'application/octet-stream'
+}
+
+/** Keeps the file name, so whoever downloads it gets `report.pdf`, not the ticket id. */
+function contentDisposition(path: string): string {
+  const name = basename(path)
+  const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`
+}
+
+/** ChatGPT file URLs (`openai/fileParams`): https on an OpenAI host. Nothing else is fetched. */
+export function isOpenAiFileUrl(url: URL): boolean {
+  if (url.protocol !== 'https:' || url.username || url.password) return false
+  const host = url.hostname.toLowerCase()
+  return ['oaiusercontent.com', 'openai.com', 'chatgpt.com'].some(
+    (d) => host === d || host.endsWith(`.${d}`),
+  )
 }
 
 function closeWriteStream(ws: WriteStream): Promise<void> {
@@ -111,12 +140,16 @@ export class ArtifactStore {
   private readonly tickets = new Map<string, ArtifactTicket>()
   private jobwrapExeCache: string | undefined
   private publicBaseUrl: string
+  private readonly fileUrlAllowed: (url: URL) => boolean
 
   constructor(options: {
     readonly db: HarnessDb
     readonly config: McphConfig
     readonly publicBaseUrl?: string
+    /** Test seam: which file URLs saveFromUrl may fetch (default: isOpenAiFileUrl). */
+    readonly fileUrlAllowed?: (url: URL) => boolean
   }) {
+    this.fileUrlAllowed = options.fileUrlAllowed ?? isOpenAiFileUrl
     this.db = options.db
     this.config = options.config
     this.publicBaseUrl =
@@ -208,7 +241,7 @@ export class ArtifactStore {
       MAX_ARTIFACT_BYTES,
       Math.max(1024, Math.floor(options.maxBytes ?? MAX_ARTIFACT_BYTES)),
     )
-    const maxUses = options.mode === 'download' ? 3 : 1
+    const maxUses = options.mode === 'download' ? DOWNLOAD_USES : 1
     const ticket = randomBytes(32).toString('base64url')
     const expiresAt = now + ttlS * 1000
 
@@ -233,6 +266,106 @@ export class ArtifactStore {
       maxUses,
       expiresAt,
     }
+  }
+
+  /**
+   * Saves a ChatGPT sandbox file (`openai/fileParams` download_url) at absPath: the server fetches
+   * it, so no upload command runs in the client's sandbox. Same root/handle checks and atomic
+   * write as a PUT upload. Only OpenAI file hosts are fetched, redirects included.
+   */
+  async saveFromUrl(options: {
+    readonly absPath: string
+    readonly url: string
+    readonly sessionId: string
+    readonly maxBytes?: number
+    readonly signal?: AbortSignal
+  }): Promise<{ path: string; bytes: number; sha256: string }> {
+    const maxBytes = Math.min(MAX_ARTIFACT_BYTES, options.maxBytes ?? MAX_ARTIFACT_BYTES)
+    const checkedPath = resolveInRoots(
+      options.absPath,
+      options.absPath,
+      this.allowedRoots('upload'),
+      false,
+    )
+    let url = options.url
+    let res: Response | undefined
+    for (let hop = 0; hop <= MAX_FILE_REDIRECTS; hop++) {
+      let parsed: URL
+      try {
+        parsed = new URL(url)
+      } catch {
+        parsed = new URL('invalid:')
+      }
+      if (!this.fileUrlAllowed(parsed)) {
+        throw new HarnessError(
+          `${parsed.protocol}//${parsed.host} is not a ChatGPT file URL`,
+          'INVALID_ARGS',
+          {
+            hint: 'Pass the file object ChatGPT provides for a /mnt/data file; other URLs are not fetched.',
+          },
+        )
+      }
+      res = await fetch(parsed, {
+        redirect: 'manual',
+        signal: options.signal ?? AbortSignal.timeout(120_000),
+      })
+      const next = res.headers.get('location')
+      if (res.status < 300 || res.status >= 400 || !next) break
+      await res.body?.cancel()
+      url = new URL(next, parsed).toString()
+      res = undefined
+    }
+    if (!res) throw new HarnessError('Too many redirects fetching the file', 'INVALID_ARGS')
+    if (!res.ok || !res.body) {
+      throw new HarnessError(`Fetching the file failed: HTTP ${res.status}`, 'INVALID_ARGS', {
+        hint: 'ChatGPT file links expire quickly; pass the file again.',
+      })
+    }
+    if (Number(res.headers.get('content-length') ?? '0') > maxBytes) {
+      await res.body.cancel()
+      throw new HarnessError('File exceeds max_bytes', 'INVALID_ARGS')
+    }
+
+    mkdirSync(dirname(checkedPath), { recursive: true })
+    await this.verifyHandle(checkedPath, 'upload')
+    const tmpPath = `${checkedPath}.mcph-upload-${randomUUID()}.tmp`
+    const hash = createHash('sha256')
+    let bytes = 0
+    try {
+      await pipeline(
+        Readable.fromWeb(res.body as import('node:stream/web').ReadableStream<Uint8Array>),
+        async function* (src: AsyncIterable<Buffer>) {
+          for await (const chunk of src) {
+            bytes += chunk.byteLength
+            if (bytes > maxBytes) throw new HarnessError('File exceeds max_bytes', 'INVALID_ARGS')
+            hash.update(chunk)
+            yield chunk
+          }
+        },
+        createWriteStream(tmpPath),
+      )
+      renameSync(tmpPath, checkedPath)
+    } catch (err) {
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath)
+      } catch {}
+      throw err
+    }
+    const sha256 = hash.digest('hex')
+    this.db
+      .prepare(
+        'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        Date.now(),
+        options.sessionId,
+        'artifact',
+        'artifact:put',
+        checkedPath,
+        'ok',
+        JSON.stringify({ bytes, sha256, via: 'chatgpt_file' }),
+      )
+    return { path: checkedPath, bytes, sha256 }
   }
 
   async handleRequest(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
@@ -266,7 +399,8 @@ export class ArtifactStore {
     }
 
     const method = req.method ?? 'GET'
-    if (record.mode === 'download' && method !== 'GET') {
+    const head = record.mode === 'download' && method === 'HEAD'
+    if (record.mode === 'download' && method !== 'GET' && !head) {
       res.writeHead(405, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: 'METHOD_NOT_ALLOWED' }))
       return
@@ -277,9 +411,9 @@ export class ArtifactStore {
       return
     }
 
-    record.uses += 1
-    if (record.uses >= record.maxUses) {
-      this.tickets.delete(key)
+    if (!head) {
+      record.uses += 1
+      if (record.uses >= record.maxUses) this.tickets.delete(key)
     }
 
     try {
@@ -303,6 +437,18 @@ export class ArtifactStore {
           res.end(JSON.stringify({ error: 'ARTIFACT_TOO_LARGE' }))
           return
         }
+        const headers = {
+          'Content-Type': contentTypeFor(checkedPath),
+          'Content-Length': String(st.size),
+          'Content-Disposition': contentDisposition(checkedPath),
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        }
+        if (head) {
+          res.writeHead(200, headers)
+          res.end()
+          return
+        }
         this.db
           .prepare(
             'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -317,12 +463,7 @@ export class ArtifactStore {
             JSON.stringify({ bytes: st.size }),
           )
 
-        res.writeHead(200, {
-          'Content-Type': contentTypeFor(checkedPath),
-          'Content-Length': String(st.size),
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        })
+        res.writeHead(200, headers)
         await new Promise<void>((resolve, reject) => {
           const stream = createReadStream(checkedPath)
           stream.on('error', (err) => reject(err))

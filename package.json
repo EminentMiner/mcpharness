@@ -18,6 +18,7 @@
     "native/**/*.cs",
     "mcph.config.example.json",
     "third_party/codex-LICENSE",
+    "third_party/chat-on-steroids-LICENSE",
     "docs/INSTALLATION.md",
     "docs/USAGE.md",
     "docs/SIMPLE_SETUP.md"

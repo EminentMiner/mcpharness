@@ -33,6 +33,7 @@ const WORKFLOW_ACTIONS = [
   'load_skill',
   'find_skills',
   'resume',
+  'finish',
 ] as const
 
 const STEP_STATUSES = ['pending', 'in_progress', 'done', 'skipped', 'failed'] as const
@@ -324,6 +325,65 @@ export function createWorkflowTool(
     }
   }
 
+  /**
+   * Completion check, the server-side half of Chat On Steroids' Goal loop: before the final answer the
+   * model asks whether anything it took on is still open. Open steps or a command whose latest run
+   * failed make this an error, so the model keeps working instead of stopping early.
+   */
+  const finish = (ctx: ToolContext, task: string, note: string | undefined): ToolResult => {
+    const row = getLane(ctx, task)
+    const steps = parseSteps(row?.steps_json ?? null) as Array<{
+      title?: unknown
+      status?: unknown
+    }>
+    const open = steps.filter((st) => st.status === 'pending' || st.status === 'in_progress')
+    const ws = (ctx.workspace ?? ctx.cwd).toLowerCase()
+    const latest = new Map<string, { cmd: string; status: string; exitCode: number | null }>()
+    for (const j of [...(jobs?.list() ?? [])].sort((a, b) => a.startedAt - b.startedAt)) {
+      const c = j.cwd.toLowerCase()
+      if (j.sessionId !== ctx.sessionId || (ws && c !== ws && !c.startsWith(ws + sep))) continue
+      latest.set(j.commandPreview, {
+        cmd: j.commandPreview,
+        status: j.status,
+        exitCode: j.exitCode,
+      })
+    }
+    const failing = [...latest.values()].filter(
+      (j) => j.status === 'timeout' || (j.status === 'exited' && j.exitCode !== 0),
+    )
+    const lines: string[] = []
+    if (open.length > 0)
+      lines.push(
+        `Open steps:\n${open.map((st) => `- [${String(st.status)}] ${String(st.title)}`).join('\n')}`,
+      )
+    if (failing.length > 0)
+      lines.push(
+        `Latest run failed:\n${failing.map((j) => `- ${j.status === 'timeout' ? 'timed out' : `exit ${j.exitCode}`}: ${j.cmd.slice(0, 120)}`).join('\n')}`,
+      )
+    const done = lines.length === 0
+    if (done && note && !task) mirror(ctx, row, note)
+    else if (done && note) saveHandoff(db, writer(ctx), { note }, task)
+    const text = done
+      ? [
+          'No open steps or failing commands recorded.',
+          "Before answering, re-read the user's request: every item they asked for should be done and verified, or named as not done with the reason. Do not invent extra work. Report passed, failed and untested checks separately.",
+        ].join('\n')
+      : [
+          'NOT FINISHED.',
+          ...lines,
+          'Keep working: finish these, re-run the failing commands until they pass (an expected failure: say why), or mark a step skipped/failed via update_steps with the reason. Then call finish again.',
+        ].join('\n\n')
+    return {
+      content: [{ type: 'text', text }],
+      structuredContent: {
+        finished: done,
+        openSteps: open.map((st) => String(st.title)),
+        failing: failing.map((j) => j.cmd),
+      },
+      ...(done ? {} : { isError: true }),
+    }
+  }
+
   const getRow = (sessionId: string): WorkflowRow | undefined =>
     db
       .prepare(
@@ -335,7 +395,7 @@ export function createWorkflowTool(
     name: 'workflow',
     title: 'Workflow, Plan Mode & Skills',
     description:
-      'Manage session workflow: lock mutating tools in Plan Mode (enter_plan_mode), submit a plan and unlock execution (exit_plan_mode, optional require_approval), persist live step checklists (update_steps), inspect status, load skill (load_skill), find skills for a task (find_skills), or resume earlier work from another chat/account (resume). Plan Mode is per project.',
+      'Manage session workflow: lock mutating tools in Plan Mode (enter_plan_mode), submit a plan and unlock execution (exit_plan_mode, optional require_approval), persist live step checklists (update_steps), inspect status, load skill (load_skill), find skills for a task (find_skills), resume earlier work from another chat/account (resume), or check the work is really done before your final answer (finish: lists open steps and failing recent commands; isError means keep working). Plan Mode is per project.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -364,7 +424,7 @@ export function createWorkflowTool(
         note: {
           type: 'string',
           description:
-            'Short handoff note (done / next / gotchas) so another chat or account can resume.',
+            'Short handoff note (done / next / gotchas) so another chat or account can resume. For finish: the result summary.',
         },
         path: {
           type: 'string',
@@ -532,6 +592,8 @@ export function createWorkflowTool(
           structuredContent: payload,
         }
       }
+
+      if (action === 'finish') return finish(ctx, task, noteField(args))
 
       if (action === 'resume') {
         return resume(ctx, task, typeof args.path === 'string' && args.path.trim() !== '')

@@ -79,6 +79,7 @@ export class ToolRegistry {
       readonly description: string
       readonly inputSchema: Record<string, unknown>
       readonly annotations: ToolDefinition['annotations']
+      readonly _meta?: ToolDefinition['_meta']
     }> = []
 
     for (const tool of this.tools.values()) {
@@ -88,6 +89,7 @@ export class ToolRegistry {
         description: tool.description,
         inputSchema: cleanGeminiToolSchema(tool.inputSchema as unknown as Record<string, unknown>),
         annotations: tool.annotations,
+        ...(tool._meta ? { _meta: tool._meta } : {}),
       })
     }
     return list

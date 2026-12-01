@@ -98,7 +98,7 @@ export class HttpHarnessServer {
   } {
     const method = req.method ?? 'GET'
 
-    if (['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'].indexOf(method) === -1) {
+    if (['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS'].indexOf(method) === -1) {
       return { status: 405, message: 'Method Not Allowed' }
     }
 
@@ -129,7 +129,7 @@ export class HttpHarnessServer {
       return { status: 404, message: 'Not Found' }
     }
 
-    if (method === 'PUT' && !pathname.startsWith('/artifacts/')) {
+    if ((method === 'PUT' || method === 'HEAD') && !pathname.startsWith('/artifacts/')) {
       return { status: 405, message: 'Method Not Allowed' }
     }
 

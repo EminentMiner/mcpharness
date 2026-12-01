@@ -48,7 +48,9 @@ mcpharness can load workspace instructions and discover `SKILL.md` files. Set up
 
 ## File transfers and Code Mode
 
-- **Artifacts.** Use `artifact` to request temporary upload or download links for files such as logs, screenshots, or build output. File contents travel directly through the link. Treat the link as private while it works, and use the route supplied by the connected MCP client or proxy.
+- **Artifacts.** Use `artifact` to request temporary upload or download links for files such as logs, screenshots, or build output. File contents travel directly through the link. Treat the link as private while it works, and use the route supplied by the connected MCP client or proxy. In ChatGPT, files from its sandbox are passed to `artifact` directly and mcpharness saves them, so no upload link is needed.
+- **Finishing work.** Before its final answer, the client can call `workflow` with `finish`. It reports steps still open and commands whose last run failed, so the model keeps working instead of stopping early.
+- **Secrets stay on the PC.** API keys, tokens, private keys and secret settings in tool results are replaced with a marker such as `[OpenAI key hidden by mcph]` before they reach the chat. Your files keep the real values.
 - **Code Mode.** Enabled by default. The client can group tool calls in a short JavaScript or TypeScript script. This helps Gemini gather several results and return a concise summary. The same policy checks and approvals apply to the underlying calls.
 
 ## Work while your PC is offline

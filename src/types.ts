@@ -81,6 +81,8 @@ export interface ToolDefinition {
   readonly description: string
   readonly inputSchema: JsonSchemaObject
   readonly annotations: ToolAnnotations
+  /** Client-specific descriptor hints, e.g. ChatGPT's `openai/fileParams`. */
+  readonly _meta?: Readonly<Record<string, unknown>>
   readonly execute: (args: Record<string, unknown>, ctx: ToolContext) => Promise<ToolResult>
 }
 

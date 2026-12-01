@@ -25,6 +25,7 @@ import {
 } from '../fs/textio.ts'
 import { computeFileVersion, computeFileVersionFromBytes } from '../fs/version.ts'
 import { TextRetainer } from '../retention/retain.ts'
+import { MASK_TAG } from '../retention/secrets.ts'
 import type { ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 import { createSqliteObservationStore, type FsObservationStore } from './code_query.ts'
 
@@ -489,6 +490,15 @@ export function createCodePatchTool(deps: CodePatchDeps): ToolDefinition {
       const fileEntries = parseFileEntries(args.files)
       if (!patchStr && fileEntries.length === 0) {
         throw new HarnessError('patch or files argument is required', 'INVALID_ARGS')
+      }
+      if (patchStr.includes(MASK_TAG) || fileEntries.some((f) => f.content.includes(MASK_TAG))) {
+        throw new HarnessError(
+          `Content contains a masked secret placeholder ("${MASK_TAG}"); writing it would destroy the real value`,
+          'INVALID_ARGS',
+          {
+            hint: 'Edit around the secret: patch only the lines you need, leaving secret lines out of context, or ask the owner to set the value.',
+          },
+        )
       }
       const dryRun = args.dry_run === true
 
