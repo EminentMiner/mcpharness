@@ -3,9 +3,9 @@
  */
 
 import { type ChildProcess, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import { TextDecoder } from 'node:util'
 import { HarnessError } from '../errors.ts'
+import { cleanToolEnv, NULL_DEVICE, trustedGitPath } from '../platform.ts'
 
 export function validateGitRev(rev: string): string {
   if (!/^[A-Za-z0-9_./~^@{}:-]+$/.test(rev) || rev.startsWith('-')) {
@@ -14,21 +14,16 @@ export function validateGitRev(rev: string): string {
   return rev
 }
 
+/** PATH git gets on Windows (its own bin dirs and System32 only). */
+export const WIN_GIT_PATH =
+  'C:\\Program Files\\Git\\cmd;C:\\Program Files\\Git\\bin;C:\\Windows\\System32'
+
 function resolveGitPath(): string {
-  const envPath = process.env.MCPH_GIT_PATH
-  if (envPath && existsSync(envPath)) {
-    return envPath
-  }
-  const candidates = [
-    'C:\\Program Files\\Git\\cmd\\git.exe',
-    'C:\\Program Files\\Git\\bin\\git.exe',
-  ]
-  for (const c of candidates) {
-    if (existsSync(c)) {
-      return c
-    }
-  }
-  throw new HarnessError('Trusted git.exe not found on system', 'GIT_FAILED')
+  const found = trustedGitPath()
+  if (found) return found
+  throw new HarnessError('Trusted git not found on system', 'GIT_FAILED', {
+    hint: 'Install Git (macOS: xcode-select --install or brew install git) or set MCPH_GIT_PATH.',
+  })
 }
 
 async function runGit(
@@ -43,7 +38,7 @@ async function runGit(
     '-c',
     'core.fsmonitor=false',
     '-c',
-    'core.hooksPath=NUL',
+    `core.hooksPath=${NULL_DEVICE}`,
     '-c',
     'diff.external=',
     '-c',
@@ -57,13 +52,7 @@ async function runGit(
     : [...baseArgs, ...args]
 
   const cleanEnv = {
-    PATH: 'C:\\Program Files\\Git\\cmd;C:\\Program Files\\Git\\bin;C:\\Windows\\System32',
-    SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
-    ComSpec: process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe',
-    WINDIR: process.env.WINDIR ?? 'C:\\Windows',
-    TEMP: process.env.TEMP ?? 'C:\\Windows\\Temp',
-    TMP: process.env.TMP ?? 'C:\\Windows\\Temp',
-    PATHEXT: process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD',
+    ...cleanToolEnv(WIN_GIT_PATH),
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '',

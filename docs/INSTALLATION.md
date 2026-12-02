@@ -16,6 +16,46 @@ Test-Path "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 
 Install Chrome for browser automation, Git to use repository history or worktree staging, and ripgrep for text search and file globs. You can add these as you need them. [Download ripgrep](https://github.com/BurntSushi/ripgrep/releases)
 
+### On a Mac
+
+mcpharness also runs on macOS. It needs no compiler: the macOS helpers run on the same Node.js as the server. Install the extras with the Xcode command line tools and Homebrew.
+
+```bash
+node --version
+xcode-select --install
+brew install ripgrep
+```
+
+The setup steps below work the same in Terminal. Use `cp mcph.config.example.json mcph.config.json`, write roots as POSIX paths such as `"/Users/you/Projects/my-app"`, and use `curl http://127.0.0.1:7801/healthz` to check the server. Tailscale's Mac app includes the `tailscale` command; if Terminal can't find it, use `/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
+
+macOS differences:
+
+- Shell commands run in `bash` by default. `shell: "powershell"` works if `pwsh` is installed; `cmd` is Windows-only.
+- Runtime data lives in `~/.mcpharness`. `"roots": ["*"]` gives access to `/`.
+- Approval requests and the connection prompt appear as macOS notifications and dialogs. `elevated` commands ask for your administrator password.
+- `event_logs` reads the macOS unified log. Process and port listings cover your user's processes.
+- For `look` and `desktop`, allow the app that starts mcpharness (Terminal, iTerm, or your editor) under **System Settings → Privacy & Security**. It needs **Screen Recording** for screenshots and **Accessibility** for input and UI elements. Restart mcpharness after granting them. Without these permissions, the tools report what is missing; they never return a blank screenshot.
+- Commands stop when their job is killed or mcpharness exits. macOS has no per-job memory limit, so a job's memory is not capped.
+
+To start mcpharness at login, create a LaunchAgent from the installation folder:
+
+```bash
+cat > ~/Library/LaunchAgents/com.mcpharness.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.mcpharness</string>
+  <key>ProgramArguments</key><array><string>$(command -v node)</string><string>src/main.ts</string></array>
+  <key>WorkingDirectory</key><string>$(pwd)</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+EOF
+launchctl load ~/Library/LaunchAgents/com.mcpharness.plist
+```
+
+Stop it with `launchctl unload ~/Library/LaunchAgents/com.mcpharness.plist`. A LaunchAgent has its own privacy permissions, so grant Screen Recording and Accessibility to `node` itself if you use the desktop tools this way.
+
 ## Choose a workspace
 
 Download or extract the project into a folder you control. Open PowerShell there and copy the sample config.

@@ -17,7 +17,7 @@ import {
   type WriteStream,
 } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { basename, dirname, extname, join } from 'node:path'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
@@ -25,6 +25,7 @@ import { ensureNativeBinary } from '../../native/build.ts'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import { resolveInRoots } from '../fs/paths.ts'
+import { isPathInside } from '../platform.ts'
 import type { McphConfig } from '../types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -60,13 +61,10 @@ export interface MintedArtifact {
  * folder, not a broad ancestor such as C:\ that happens to be listed first.
  */
 export function selectMatchingRoot(absPath: string, roots: readonly string[]): string | undefined {
-  const target = absPath.toLowerCase()
   let best: string | undefined
   for (const root of roots) {
-    const norm = root.toLowerCase()
-    const withSep = norm.endsWith('\\') || norm.endsWith('/') ? norm : `${norm}\\`
-    const contains = target === norm || target.startsWith(withSep)
-    if (contains && (best === undefined || root.length > best.length)) best = root
+    if (isPathInside(absPath, root) && (best === undefined || root.length > best.length))
+      best = root
   }
   return best
 }
@@ -175,9 +173,13 @@ export class ArtifactStore {
     if (this.jobwrapExeCache && existsSync(this.jobwrapExeCache)) {
       return this.jobwrapExeCache
     }
-    const exe = ensureNativeBinary('jobwrap', [join(process.cwd(), 'native', 'jobwrap.cs')], {
-      dataDir: this.config.dataDir,
-    })
+    const exe = ensureNativeBinary(
+      'jobwrap',
+      [resolve(import.meta.dirname, '../../native/jobwrap.cs')],
+      {
+        dataDir: this.config.dataDir,
+      },
+    )
     this.jobwrapExeCache = exe
     return exe
   }

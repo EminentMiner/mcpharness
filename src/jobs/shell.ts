@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, lstatSync, mkdirSync, openSync, unlinkSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { HarnessError } from '../errors.ts'
 
 export type ShellKind = 'powershell' | 'cmd' | 'bash'
@@ -53,7 +53,26 @@ export const SAFE_ENV_ALLOWLIST = [
   'OS',
   'PROCESSOR_ARCHITECTURE',
   'NUMBER_OF_PROCESSORS',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TMPDIR',
+  'TERM',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'DEVELOPER_DIR',
+  'SDKROOT',
 ] as const
+
+/** The shell `exec` uses when none is given: PowerShell on Windows, bash on macOS/Linux. */
+export function defaultShell(): ShellKind {
+  return process.platform === 'win32' ? 'powershell' : 'bash'
+}
 
 export function candidatePwshPaths(env: NodeJS.ProcessEnv = process.env): string[] {
   const programFiles = env.ProgramFiles ?? 'C:\\Program Files'
@@ -87,11 +106,25 @@ export function resolvePwshPath(
     for (const candidate of candidatePwshPaths(env)) {
       if (candidateExists(candidate)) return candidate
     }
+  } else {
+    for (const candidate of ['/opt/homebrew/bin/pwsh', '/usr/local/bin/pwsh', '/usr/bin/pwsh']) {
+      if (candidateExists(candidate)) return candidate
+    }
   }
   return 'pwsh'
 }
 
 export const resolvePwsh = resolvePwshPath
+
+const POSIX_FALLBACK_PATH_DIRS = [
+  '/opt/homebrew/bin',
+  '/opt/homebrew/sbin',
+  '/usr/local/bin',
+  '/usr/bin',
+  '/bin',
+  '/usr/sbin',
+  '/sbin',
+] as const
 
 export function scrubbedParentEnv(
   parentEnv: NodeJS.ProcessEnv = process.env,
@@ -102,6 +135,18 @@ export function scrubbedParentEnv(
     if (value !== undefined && allowedSet.has(key.toUpperCase())) {
       env[key] = value
     }
+  }
+  if (process.platform !== 'win32') {
+    // LaunchAgents / GUI-launched mcph on macOS inherit a minimal PATH without Homebrew or node's bin dir.
+    const cur = (env.PATH ?? '').split(':').filter(Boolean)
+    const seen = new Set(cur)
+    for (const dir of [dirname(process.execPath), ...POSIX_FALLBACK_PATH_DIRS]) {
+      if (dir && !seen.has(dir)) {
+        cur.push(dir)
+        seen.add(dir)
+      }
+    }
+    env.PATH = cur.join(':')
   }
   return env
 }
@@ -157,6 +202,15 @@ function quoteWin32Arg(arg: string): string {
   return res
 }
 
+/**
+ * The command line jobwrap receives (base64'd): a Windows command line string, or on macOS/Linux
+ * a JSON argv array (no shell re-parsing on the way).
+ */
+function toCmdLine(exe: string, args: readonly string[]): string {
+  if (process.platform !== 'win32') return JSON.stringify([exe, ...args])
+  return `${quoteWin32Arg(exe)} ${args.map(quoteWin32Arg).join(' ')}`
+}
+
 export interface PreparedShellCommand {
   readonly shell: ShellKind
   readonly exe: string
@@ -182,7 +236,7 @@ ${command}${ENCODING_EPILOGUE}`
     if (script.length <= 8000 && !hasParamOrUsing) {
       const encoded = Buffer.from(script, 'utf16le').toString('base64')
       const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded]
-      const rawCmdLine = `${quoteWin32Arg(pwshExe)} ${args.map(quoteWin32Arg).join(' ')}`
+      const rawCmdLine = toCmdLine(pwshExe, args)
       return {
         shell,
         exe: pwshExe,
@@ -210,7 +264,7 @@ ${command}${ENCODING_EPILOGUE}`
       '-Command',
       `${ENCODING_PREAMBLE}& '${escapedPs1}'; if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`,
     ]
-    const rawCmdLine = `${quoteWin32Arg(pwshExe)} ${args.map(quoteWin32Arg).join(' ')}`
+    const rawCmdLine = toCmdLine(pwshExe, args)
     return {
       shell,
       exe: pwshExe,
@@ -225,6 +279,11 @@ ${command}${ENCODING_EPILOGUE}`
   }
 
   if (shell === 'cmd') {
+    if (process.platform !== 'win32') {
+      throw new HarnessError('cmd is only available on Windows', 'INVALID_ARGS', {
+        hint: 'Use shell="bash" (the default here) or "powershell" if pwsh is installed.',
+      })
+    }
     if (/[\r\n]/.test(command)) {
       throw new HarnessError('cmd commands cannot contain CR or LF characters', 'INVALID_ARGS')
     }
@@ -243,9 +302,10 @@ ${command}${ENCODING_EPILOGUE}`
   }
 
   if (shell === 'bash') {
-    const bashExe = 'C:\\Program Files\\Git\\bin\\bash.exe'
+    const bashExe =
+      process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : '/bin/bash'
     const args = ['--noprofile', '--norc', '-c', command]
-    const rawCmdLine = `${quoteWin32Arg(bashExe)} ${args.map(quoteWin32Arg).join(' ')}`
+    const rawCmdLine = toCmdLine(bashExe, args)
     return {
       shell,
       exe: bashExe,

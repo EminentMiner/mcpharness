@@ -1,12 +1,13 @@
 {
   "name": "mcpharness",
   "version": "1.0.0",
-  "description": "Give Gemini Web a Windows workspace, terminal, browser, and desktop. Keep working on Gemini app limits when your Antigravity quota runs out.",
+  "description": "Give Gemini Web a Windows or macOS workspace, terminal, browser, and desktop. Keep working on Gemini app limits when your Antigravity quota runs out.",
   "license": "Apache-2.0",
   "type": "module",
   "private": true,
   "os": [
-    "win32"
+    "win32",
+    "darwin"
   ],
   "engines": {
     "node": ">=26.7.0"
@@ -16,6 +17,7 @@
     "src/db/schema.sql",
     "native/build.ts",
     "native/**/*.cs",
+    "native/posix/*.ts",
     "mcph.config.example.json",
     "third_party/codex-LICENSE",
     "third_party/chat-on-steroids-LICENSE",

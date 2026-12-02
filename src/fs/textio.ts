@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import {
   closeSync,
   existsSync,
+  fchmodSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -14,6 +15,7 @@ import {
 } from 'node:fs'
 import { dirname } from 'node:path'
 import { HarnessError } from '../errors.ts'
+import { IS_WIN } from '../platform.ts'
 
 export type TextEncodingKind = 'utf8' | 'utf8-bom' | 'utf16le-bom'
 
@@ -153,13 +155,20 @@ const BACKOFF_DELAYS = [10, 20, 40, 80, 160, 320]
 export async function atomicWriteFile(filePath: string, bytes: Uint8Array): Promise<void> {
   mkdirSync(dirname(filePath), { recursive: true })
 
+  let existingMode: number | undefined
+  if (!IS_WIN) {
+    try {
+      existingMode = statSync(filePath).mode & 0o7777
+    } catch {}
+  }
+
   const tmpPath = `${filePath}.mcph-tmp-${process.pid}-${randomBytes(6).toString('hex')}`
   let renamed = false
 
   try {
     let fd: number
     try {
-      fd = openSync(tmpPath, 'wx', 0o600)
+      fd = openSync(tmpPath, 'wx', IS_WIN ? 0o600 : 0o666)
     } catch (err: unknown) {
       throw new HarnessError(`Failed to open temp file for writing: ${tmpPath}`, 'FS_BUSY', {
         cause: err,
@@ -170,6 +179,11 @@ export async function atomicWriteFile(filePath: string, bytes: Uint8Array): Prom
       let offset = 0
       while (offset < bytes.byteLength) {
         offset += writeSync(fd, bytes, offset, bytes.byteLength - offset)
+      }
+      if (!IS_WIN && existingMode !== undefined) {
+        try {
+          fchmodSync(fd, existingMode)
+        } catch {}
       }
       fsyncSync(fd)
     } finally {

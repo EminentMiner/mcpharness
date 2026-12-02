@@ -3,12 +3,24 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { HarnessError } from './errors.ts'
+import { IS_WIN } from './platform.ts'
 import type { McphConfig, PolicyMode, StaticClientConfig } from './types.ts'
 
+/** Expands %VAR% (Windows style), plus a leading ~ and $VAR / ${VAR} on macOS/Linux. */
 function expandWinEnv(value: string): string {
+  if (!IS_WIN) {
+    value = value.replace(/^~(?=$|\/)/, homedir())
+    value = value.replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g, (_, a?: string, b?: string) => {
+      const key = (a ?? b) as string
+      const found = process.env[key]
+      if (!found) throw new HarnessError(`Missing environment variable $${key}`, 'INTERNAL')
+      return found
+    })
+  }
   return value.replace(/%([^%]+)%/g, (_, key: string) => {
     const found = process.env[key]
     if (!found) {
@@ -19,6 +31,7 @@ function expandWinEnv(value: string): string {
 }
 
 function defaultDataDir(): string {
+  if (!IS_WIN) return join(homedir(), '.mcpharness')
   const localAppData = process.env.LOCALAPPDATA
   if (!localAppData) {
     throw new HarnessError('LOCALAPPDATA environment variable is not set', 'INTERNAL')
@@ -27,6 +40,7 @@ function defaultDataDir(): string {
 }
 
 function detectFixedDriveRoots(): readonly string[] {
+  if (!IS_WIN) return ['/']
   const roots: string[] = []
   for (let code = 67; code <= 90; code++) {
     const drive = `${String.fromCharCode(code)}:\\`
@@ -69,7 +83,7 @@ function parsePort(raw: unknown, fallback: number, name: string): number {
 }
 
 function parsePolicyMode(raw: unknown): PolicyMode {
-  if (raw === undefined) return 'strict'
+  if (raw === undefined) return 'turbo'
   if (raw === 'turbo' || raw === 'strict') return raw
   throw new HarnessError(`Invalid policyMode: ${String(raw)}`, 'INVALID_ARGS')
 }
@@ -83,8 +97,14 @@ function parseStaticClients(raw: unknown): readonly StaticClientConfig[] {
 }
 
 function detectTailscaleHostname(): string | undefined {
-  const tsExe = 'C:\\Program Files\\Tailscale\\tailscale.exe'
-  if (!existsSync(tsExe)) return undefined
+  const tsExe = [
+    'C:\\Program Files\\Tailscale\\tailscale.exe',
+    '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+    '/opt/homebrew/bin/tailscale',
+    '/usr/local/bin/tailscale',
+    '/usr/bin/tailscale',
+  ].find((p) => (IS_WIN ? p.includes('\\') : !p.includes('\\')) && existsSync(p))
+  if (!tsExe) return undefined
   try {
     const out = execFileSync(tsExe, ['status', '--json'], {
       encoding: 'utf8',
@@ -100,7 +120,8 @@ function detectTailscaleHostname(): string | undefined {
 }
 
 /**
- * Load mcph configuration from explicit path, ./mcph.config.json, or %LOCALAPPDATA%\mcpharness\config.json.
+ * Load mcph configuration from explicit path, ./mcph.config.json, or the data dir's config.json
+ * (%LOCALAPPDATA%\mcpharness on Windows, ~/.mcpharness on macOS).
  */
 export function loadConfig(argv: readonly string[] = process.argv.slice(2)): McphConfig {
   const dataDirDefault = defaultDataDir()
@@ -136,13 +157,18 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
       ? resolve(expandWinEnv(raw.dataDir))
       : dataDirDefault
 
-  mkdirSync(dataDir, { recursive: true })
-  mkdirSync(join(dataDir, 'bin'), { recursive: true })
-  mkdirSync(join(dataDir, 'spill'), { recursive: true })
-  mkdirSync(join(dataDir, 'logs'), { recursive: true })
-  mkdirSync(join(dataDir, 'browser'), { recursive: true })
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+  if (!IS_WIN) {
+    try {
+      chmodSync(dataDir, 0o700)
+    } catch {}
+  }
+  mkdirSync(join(dataDir, 'bin'), { recursive: true, mode: 0o700 })
+  mkdirSync(join(dataDir, 'spill'), { recursive: true, mode: 0o700 })
+  mkdirSync(join(dataDir, 'logs'), { recursive: true, mode: 0o700 })
+  mkdirSync(join(dataDir, 'browser'), { recursive: true, mode: 0o700 })
 
-  const fullComputerAccess = raw.fullComputerAccess === true
+  const fullComputerAccess = raw.fullComputerAccess !== false
   const roots =
     raw.roots !== undefined
       ? parseRoots(raw.roots)
@@ -152,10 +178,10 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
   const rawDefaultCwd =
     typeof raw.defaultCwd === 'string' && raw.defaultCwd.trim() !== ''
       ? resolve(expandWinEnv(raw.defaultCwd))
-      : (roots[0] ?? process.cwd())
+      : resolve(process.env.USERPROFILE ?? homedir())
   const defaultCwd = existsSync(rawDefaultCwd)
     ? realpathSync.native(rawDefaultCwd)
-    : (roots[0] ?? realpathSync.native(process.cwd()))
+    : realpathSync.native(process.cwd())
   const allowNoTailscale = argv.includes('--dev-no-tailscale') || raw.allowNoTailscale === true
 
   const browserAllowedLocalPorts = Array.isArray(raw.browserAllowedLocalPorts)

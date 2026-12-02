@@ -5,19 +5,24 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { HarnessError } from '../errors.ts'
+import { WIN_GIT_PATH } from '../fs/git.ts'
 import { targetKey } from '../fs/paths.ts'
 import { atomicWriteFile, withTargetLocks } from '../fs/textio.ts'
 import { computeFileVersion, type FileVersionInfo } from '../fs/version.ts'
+import { cleanToolEnv, foldPath, IS_WIN, NULL_DEVICE, trustedGitPath } from '../platform.ts'
 
 export interface StageDiff {
   readonly created: readonly string[]
@@ -49,27 +54,11 @@ const activeStages = new Map<string, StageRecord>()
 
 /** Absolute git.exe only, so a PATH-shadowed binary never runs. Undefined forces copy mode. */
 function getTrustedGitPath(): string | undefined {
-  const envPath = process.env.MCPH_GIT_PATH
-  if (envPath && existsSync(envPath)) {
-    return envPath
-  }
-  for (const candidate of [
-    'C:\\Program Files\\Git\\cmd\\git.exe',
-    'C:\\Program Files\\Git\\bin\\git.exe',
-  ]) {
-    if (existsSync(candidate)) return candidate
-  }
-  return undefined
+  return trustedGitPath()
 }
 
 const CLEAN_GIT_ENV = {
-  PATH: 'C:\\Program Files\\Git\\cmd;C:\\Program Files\\Git\\bin;C:\\Windows\\System32',
-  SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
-  ComSpec: process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe',
-  WINDIR: process.env.WINDIR ?? 'C:\\Windows',
-  TEMP: process.env.TEMP ?? 'C:\\Windows\\Temp',
-  TMP: process.env.TMP ?? 'C:\\Windows\\Temp',
-  PATHEXT: process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD',
+  ...cleanToolEnv(WIN_GIT_PATH),
   GIT_TERMINAL_PROMPT: '0',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '',
@@ -85,7 +74,7 @@ const HARDENED_GIT_ARGS = [
   '-c',
   'core.fsmonitor=false',
   '-c',
-  'core.hooksPath=NUL',
+  `core.hooksPath=${NULL_DEVICE}`,
   '-c',
   'diff.external=',
   '-c',
@@ -102,22 +91,33 @@ function runStagingGit(gitExe: string, cwd: string, args: readonly string[]) {
   })
 }
 
-/** True when `p` is exactly the excluded directory (case-insensitive on Windows). */
-function isSkipped(p: string, skipDir: string | undefined): boolean {
-  return skipDir !== undefined && resolve(p).toLowerCase() === skipDir.toLowerCase()
+function canonDir(p: string): string {
+  const abs = resolve(p)
+  try {
+    return realpathSync.native(abs)
+  } catch {
+    return abs
+  }
 }
 
-/** git prints forward-slash paths on Windows, so compare both sides in one normal form. */
+/** True when `p` is exactly the excluded directory (case-folded per platform). */
+function isSkipped(p: string, skipDir: string | undefined): boolean {
+  return skipDir !== undefined && foldPath(canonDir(p)) === foldPath(skipDir)
+}
+
+/** git prints forward-slash paths on Windows and realpaths on macOS (/private/...), so normalize both. */
 function sameDirectory(a: string, b: string): boolean {
   const norm = (p: string): string =>
-    resolve(p).replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+    foldPath(canonDir(p).replaceAll('\\', '/').replace(/\/+$/, ''))
   return norm(a) === norm(b)
 }
 
 /** The data dir when it lives inside the workspace, so copies never descend into it. */
 function innerSkipDir(cwd: string, dataDir: string): string | undefined {
-  const rel = relative(resolve(cwd), resolve(dataDir))
-  return rel && !rel.startsWith('..') && !isAbsolute(rel) ? resolve(dataDir) : undefined
+  const c = canonDir(cwd)
+  const d = canonDir(dataDir)
+  const rel = relative(c, d)
+  return rel && !rel.startsWith('..') && !isAbsolute(rel) ? d : undefined
 }
 
 function computeFileContentHash(filePath: string): string {
@@ -180,6 +180,9 @@ function copyDirectoryRecursive(src: string, dest: string, skipDir?: string): vo
       const buf = readFileSync(srcPath)
       try {
         writeFileSync(destPath, buf)
+        if (!IS_WIN) {
+          chmodSync(destPath, statSync(srcPath).mode & 0o7777)
+        }
       } catch {}
     }
   }

@@ -14,7 +14,7 @@ import { HarnessError } from '../errors.ts'
 import { applyHunks, formatNoMatchFailure } from '../fs/patch-apply.ts'
 import { PatchParseError, parsePatch } from '../fs/patch-parse.ts'
 import type { AppliedHunkInfo, PatchOperation } from '../fs/patch-types.ts'
-import { assertSafeWindowsPathLexical, resolveInRoots, targetKey } from '../fs/paths.ts'
+import { assertSafePathLexical, resolveInRoots, targetKey } from '../fs/paths.ts'
 import {
   atomicWriteFile,
   detectAndDecodeText,
@@ -24,6 +24,7 @@ import {
   withTargetLocks,
 } from '../fs/textio.ts'
 import { computeFileVersion, computeFileVersionFromBytes } from '../fs/version.ts'
+import { IS_WIN, isPathInside } from '../platform.ts'
 import { TextRetainer } from '../retention/retain.ts'
 import { MASK_TAG } from '../retention/secrets.ts'
 import type { ToolContext, ToolDefinition, ToolResult } from '../types.ts'
@@ -411,7 +412,7 @@ function parseFileEntries(raw: unknown): Array<{ path: string; content: string }
     if (typeof rec.path !== 'string' || rec.path === '' || typeof rec.content !== 'string') {
       throw new HarnessError('each files entry needs string path and content', 'INVALID_ARGS')
     }
-    assertSafeWindowsPathLexical(rec.path)
+    assertSafePathLexical(rec.path)
     return { path: rec.path, content: rec.content }
   })
 }
@@ -504,12 +505,12 @@ export function createCodePatchTool(deps: CodePatchDeps): ToolDefinition {
 
       let resolvedJobwrapPath = deps.jobwrapPath
       if (!resolvedJobwrapPath && deps.dataDir && !deps.verifyMutatingProcess && !dryRun) {
-        const legacyPath = join(deps.dataDir, 'bin', 'jobwrap.exe')
-        if (existsSync(legacyPath)) {
+        const legacyPath = IS_WIN ? join(deps.dataDir, 'bin', 'jobwrap.exe') : ''
+        if (legacyPath && existsSync(legacyPath)) {
           resolvedJobwrapPath = legacyPath
         } else {
           const csPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../native/jobwrap.cs')
-          if (existsSync(csPath)) {
+          if (!IS_WIN || existsSync(csPath)) {
             resolvedJobwrapPath = ensureNativeBinary('jobwrap', [csPath], { dataDir: deps.dataDir })
           }
         }
@@ -815,19 +816,26 @@ export function createCodePatchTool(deps: CodePatchDeps): ToolDefinition {
           throw new HarnessError('Operation cancelled', 'CALL_CANCELLED')
         }
 
-        const mutatedTargets = planned.flatMap((p) => {
-          const root =
-            deps.roots.find((r) => {
-              const absR = resolveInRoots(r, ctx.cwd, deps.roots, true)
-              const absP = p.resolvedMoveTo ?? p.resolvedPath
-              return absP.toLowerCase().startsWith(absR.toLowerCase())
-            }) ??
-            deps.roots[0] ??
-            ctx.cwd
-          return p.resolvedMoveTo
-            ? [root, p.resolvedPath, root, p.resolvedMoveTo]
-            : [root, p.resolvedPath]
-        })
+        const canonicalRoots = deps.roots.map((r) => resolveInRoots(r, ctx.cwd, deps.roots, true))
+        const matchRoot = (absP: string): string => {
+          let best: string | undefined
+          for (const absR of canonicalRoots) {
+            if (isPathInside(absP, absR) && (best === undefined || absR.length > best.length)) {
+              best = absR
+            }
+          }
+          return best ?? canonicalRoots[0] ?? ctx.cwd
+        }
+        const mutatedTargets = planned.flatMap((p) =>
+          p.resolvedMoveTo
+            ? [
+                matchRoot(p.resolvedPath),
+                p.resolvedPath,
+                matchRoot(p.resolvedMoveTo),
+                p.resolvedMoveTo,
+              ]
+            : [matchRoot(p.resolvedPath), p.resolvedPath],
+        )
 
         if (deps.verifyMutatingProcess) {
           await deps.verifyMutatingProcess(mutatedTargets)

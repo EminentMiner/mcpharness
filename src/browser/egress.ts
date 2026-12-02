@@ -4,7 +4,9 @@
 
 import { execFile } from 'node:child_process'
 import * as dns from 'node:dns/promises'
+import { existsSync, realpathSync } from 'node:fs'
 import { isIP } from 'node:net'
+import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { HarnessError } from '../errors.ts'
 import type { McphConfig } from '../types.ts'
@@ -267,7 +269,7 @@ const execFileAsync = promisify(execFile)
  * Uses Windows process and port metadata. Other platforms fail closed.
  */
 export function makeAgentOwnedPortChecker(jobwrapExe: string): AgentOwnedPortCheck {
-  if (process.platform !== 'win32') return async () => false
+  if (process.platform !== 'win32') return makePosixAgentOwnedPortChecker(jobwrapExe)
 
   const script = [
     '$procs = @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; exe = $_.ExecutablePath } })',
@@ -299,6 +301,95 @@ export function makeAgentOwnedPortChecker(jobwrapExe: string): AgentOwnedPortChe
     cached = { at: Date.now(), ports }
   }
 
+  return async (port: number): Promise<boolean> => {
+    if (!cached || Date.now() - cached.at > OWNED_PORT_TTL_MS) {
+      inflight ??= probe().finally(() => {
+        inflight = undefined
+      })
+      await inflight
+    }
+    return cached?.ports.has(port) ?? false
+  }
+}
+
+/** POSIX jobwrap runs as `node .../native/posix/jobwrap.ts ...`, so it is found by command line. */
+const POSIX_JOBWRAP_SCRIPT = resolve(import.meta.dirname, '../../native/posix/jobwrap.ts')
+const POSIX_JOBWRAP_REAL = (() => {
+  try {
+    return realpathSync.native(POSIX_JOBWRAP_SCRIPT)
+  } catch {
+    return POSIX_JOBWRAP_SCRIPT
+  }
+})()
+
+/** Pure: `ps -axww -o pid=,ppid=,command=` rows; jobwrap processes get `exe` = the wrapper path. */
+export function parsePsRows(stdout: string, jobwrapExe: string): ProcessRow[] {
+  const rows: ProcessRow[] = []
+  const prefixes = [
+    `${process.execPath} ${POSIX_JOBWRAP_SCRIPT} `,
+    `${process.execPath} ${POSIX_JOBWRAP_REAL} `,
+  ]
+  for (const line of stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)
+    if (!m) continue
+    const command = m[3] ?? ''
+    const isWrapper = prefixes.some((p) => command.startsWith(p))
+    rows.push({
+      pid: Number(m[1]),
+      ppid: Number(m[2]),
+      exe: isWrapper ? jobwrapExe : null,
+    })
+  }
+  return rows
+}
+
+/** Pure: `lsof -nP -iTCP -sTCP:LISTEN -Fpn` output (p<pid> then n<addr>:<port> lines). */
+export function parseLsofListeners(stdout: string): ListenerRow[] {
+  const out: ListenerRow[] = []
+  let pid = 0
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith('p')) pid = Number(line.slice(1))
+    else if (line.startsWith('n')) {
+      const port = Number(/:(\d+)$/.exec(line)?.[1])
+      if (pid > 0 && Number.isInteger(port) && port > 0) out.push({ port, pid })
+    }
+  }
+  return out
+}
+
+async function runPosixProbe(file: string, args: readonly string[]): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(file, [...args], {
+      timeout: 8000,
+      maxBuffer: 16 * 1024 * 1024,
+    })
+    return stdout
+  } catch (err) {
+    return (err as { stdout?: string }).stdout ?? ''
+  }
+}
+
+function makePosixAgentOwnedPortChecker(jobwrapExe: string): AgentOwnedPortCheck {
+  const lsofBin = ['/usr/sbin/lsof', '/usr/bin/lsof'].find((p) => existsSync(p)) ?? '/usr/sbin/lsof'
+  let cached: { readonly at: number; readonly ports: Set<number> } | undefined
+  let inflight: Promise<void> | undefined
+  const probe = async (): Promise<void> => {
+    let ports = new Set<number>()
+    try {
+      const [psOut, lsofOut] = await Promise.all([
+        runPosixProbe('/bin/ps', ['-axww', '-o', 'pid=,ppid=,command=']),
+        runPosixProbe(lsofBin, ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn']),
+      ])
+      ports = ownedLoopbackPorts(
+        parsePsRows(psOut, jobwrapExe),
+        parseLsofListeners(lsofOut),
+        jobwrapExe,
+      )
+    } catch {
+      ports = new Set()
+    }
+    cached = { at: Date.now(), ports }
+  }
   return async (port: number): Promise<boolean> => {
     if (!cached || Date.now() - cached.at > OWNED_PORT_TTL_MS) {
       inflight ??= probe().finally(() => {

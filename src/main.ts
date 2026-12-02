@@ -46,7 +46,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   if (command === 'start' || command === '') {
-    const jobwrapCs = resolve('native', 'jobwrap.cs')
+    const jobwrapCs = resolve(import.meta.dirname, '../native/jobwrap.cs')
     const jobwrapExe = ensureNativeBinary('jobwrap', [jobwrapCs], { dataDir: config.dataDir })
 
     await recoverOnStartup(db)

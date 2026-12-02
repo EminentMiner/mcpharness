@@ -1,6 +1,7 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, resolve } from 'node:path'
 import { HarnessError } from '../errors.ts'
+import { foldPath, isPathInside } from '../platform.ts'
 
 const DOS_DEVICES = new Set([
   'CON',
@@ -132,6 +133,38 @@ export function assertSafeWindowsPathLexical(rawPath: string): void {
 }
 
 /**
+ * Reject unsafe paths lexically for the active platform before any filesystem syscall.
+ * Windows applies UNC/ADS/WebDAV/DOS-device checks; POSIX allows valid names like Homebrew `node@22`,
+ * colons, and `aux.ts` while still blocking NUL/control bytes, untrimmed whitespace, and `file:` URIs.
+ */
+export function assertSafePathLexical(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === 'win32') {
+    assertSafeWindowsPathLexical(rawPath)
+    return
+  }
+  if (typeof rawPath !== 'string') {
+    throw new HarnessError('Path must be a string', 'FS_BAD_PATH')
+  }
+  if (!rawPath || rawPath !== rawPath.trim() || rawPath.includes('\0')) {
+    throw new HarnessError(`Invalid path: ${rawPath}`, 'FS_BAD_PATH')
+  }
+  if (rawPath.toLowerCase().startsWith('file:')) {
+    throw new HarnessError(`File URI not allowed: ${rawPath}`, 'FS_BAD_PATH')
+  }
+  for (let i = 0; i < rawPath.length; i++) {
+    if (rawPath.charCodeAt(i) < 0x20) {
+      throw new HarnessError(
+        `Path contains control characters or invalid filename chars: ${rawPath}`,
+        'FS_BAD_PATH',
+      )
+    }
+  }
+}
+
+/**
  * Resolve a path against cwd and verify realpath containment inside configured roots.
  */
 export function resolveInRoots(
@@ -140,7 +173,7 @@ export function resolveInRoots(
   roots: readonly string[],
   mustExist = true,
 ): string {
-  assertSafeWindowsPathLexical(rawPath)
+  assertSafePathLexical(rawPath)
 
   const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwd, rawPath)
   const canonicalRoots = roots.map((root) => realpathSync.native(resolve(root)))
@@ -174,17 +207,7 @@ export function resolveInRoots(
     }
   }
 
-  const normResolved = resolve(resolved).toLowerCase()
-  let isInside = false
-  for (const root of canonicalRoots) {
-    const normRoot = resolve(root).toLowerCase()
-    const normRootWithSep =
-      normRoot.endsWith('\\') || normRoot.endsWith('/') ? normRoot : `${normRoot}\\`
-    if (normResolved === normRoot || normResolved.startsWith(normRootWithSep)) {
-      isInside = true
-      break
-    }
-  }
+  const isInside = canonicalRoots.some((root) => isPathInside(resolve(resolved), resolve(root)))
 
   if (!isInside) {
     throw new HarnessError(`Path is outside configured roots: ${rawPath}`, 'FS_OUTSIDE_ROOT')
@@ -194,8 +217,8 @@ export function resolveInRoots(
 }
 
 /**
- * Canonical case-insensitive target key for locks and CAS observations on Windows.
+ * Canonical target key for locks and CAS observations (case-folded where the filesystem ignores case).
  */
 export function targetKey(resolvedPath: string): string {
-  return resolve(resolvedPath).toLowerCase()
+  return foldPath(resolve(resolvedPath))
 }

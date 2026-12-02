@@ -6,7 +6,7 @@
 
 import { HarnessError } from '../errors.ts'
 import type { PatchHunk, PatchOperation } from './patch-types.ts'
-import { assertSafeWindowsPathLexical } from './paths.ts'
+import { assertSafePathLexical } from './paths.ts'
 
 const BEGIN = '*** Begin Patch'
 const END = '*** End Patch'
@@ -200,7 +200,7 @@ export function parsePatch(patch: string): PatchOperation[] {
     } else if (header.startsWith(ADD)) {
       ensureUpdate(operation, line.number)
       const rawOperand = line.text.slice(line.text.indexOf(ADD) + ADD.length)
-      assertSafeWindowsPathLexical(rawOperand)
+      assertSafePathLexical(rawOperand)
       operations.push({
         kind: 'add',
         path: header.slice(ADD.length),
@@ -210,7 +210,7 @@ export function parsePatch(patch: string): PatchOperation[] {
     } else if (header.startsWith(DELETE)) {
       ensureUpdate(operation, line.number)
       const rawOperand = line.text.slice(line.text.indexOf(DELETE) + DELETE.length)
-      assertSafeWindowsPathLexical(rawOperand)
+      assertSafePathLexical(rawOperand)
       operations.push({
         kind: 'delete',
         path: header.slice(DELETE.length),
@@ -219,7 +219,7 @@ export function parsePatch(patch: string): PatchOperation[] {
     } else if (header.startsWith(UPDATE)) {
       ensureUpdate(operation, line.number)
       const rawOperand = line.text.slice(line.text.indexOf(UPDATE) + UPDATE.length)
-      assertSafeWindowsPathLexical(rawOperand)
+      assertSafePathLexical(rawOperand)
       operations.push({
         kind: 'update',
         path: header.slice(UPDATE.length),

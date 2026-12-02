@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { ensureNativeBinary } from '../../native/build.ts'
 import { type ErrorCode, HarnessError } from '../errors.ts'
+import { IS_WIN } from '../platform.ts'
 import type { DesktopElementMark, DesktopFrame, DesktopMonitorInfo } from '../types.ts'
 
 export interface DesktopSidecarOptions {
@@ -142,7 +143,7 @@ function toErrorCode(raw: string): ErrorCode {
 function hintForDeskError(code: ErrorCode): string | undefined {
   switch (code) {
     case 'E_SECURE_DESKTOP':
-      return 'Unlock the Windows session or dismiss UAC/Winlogon; headless or disconnected sessions without an interactive display cannot use GDI screen capture.'
+      return 'Unlock the desktop session or dismiss system auth prompts; headless or locked sessions without an interactive display cannot capture the screen.'
     case 'E_UIPI_ELEVATED':
       return 'Target window is elevated (admin); target a non-elevated window or run mcph elevated.'
     case 'WINDOW_NOT_FOUND':
@@ -152,13 +153,13 @@ function hintForDeskError(code: ErrorCode): string | undefined {
     case 'FOCUS_STOLEN':
       return 'Foreground window changed before the action ran; refocus the target window or omit expected_hwnd.'
     case 'DESK_UNAVAILABLE':
-      return 'Ensure an interactive desktop session is active and the target window is not protected.'
+      return 'Ensure an interactive desktop session is active, permissions are granted, and the target window is not protected.'
     case 'DESK_TIMEOUT':
       return 'Retry with include_uia=false or target a specific window instead of the full desktop.'
     case 'DESK_CRASHED':
       return 'Retry the look/desktop command so the sidecar process respawns cleanly.'
     case 'INTERNAL':
-      return 'Verify an interactive Windows desktop session is available and retry.'
+      return 'Verify an interactive desktop session is available and retry.'
     default:
       return undefined
   }
@@ -182,11 +183,15 @@ export class DesktopSidecar {
   constructor(options: DesktopSidecarOptions) {
     this.dataDir = options.dataDir
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000
-    this.nativeDir = options.nativeDir ?? resolve('native/desk')
+    this.nativeDir = options.nativeDir ?? resolve(import.meta.dirname, '../../native/desk')
   }
 
   getExePath(): string {
     if (this.exePathCache) {
+      return this.exePathCache
+    }
+    if (!IS_WIN) {
+      this.exePathCache = ensureNativeBinary('desk', [], { dataDir: this.dataDir })
       return this.exePathCache
     }
     const windir = process.env.WINDIR ?? 'C:\\Windows'

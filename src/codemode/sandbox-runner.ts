@@ -5,6 +5,7 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { createInterface } from 'node:readline'
+import { IS_WIN } from '../platform.ts'
 
 export interface SandboxRunOptions {
   readonly timeoutMs?: number
@@ -159,14 +160,12 @@ rl.on('line', async (line) => {
         serializedValue = String(resolved)
       }
 
-      process.stdout.write(\`\${JSON.stringify({ type: 'done', ok: true, value: serializedValue, logs, unhandled: unhandled() })}\\n\`)
-      process.exit(0)
+      process.stdout.write(\`\${JSON.stringify({ type: 'done', ok: true, value: serializedValue, logs, unhandled: unhandled() })}\\n\`, () => process.exit(0))
     } catch (err) {
       const errMsg = err && typeof err.message === 'string' ? err.message : String(err)
       let un = []
       try { un = unhandled() } catch {}
-      process.stdout.write(\`\${JSON.stringify({ type: 'done', ok: false, error: errMsg, logs, unhandled: un })}\\n\`)
-      process.exit(0)
+      process.stdout.write(\`\${JSON.stringify({ type: 'done', ok: false, error: errMsg, logs, unhandled: un })}\\n\`, () => process.exit(0))
     }
   }
 })
@@ -201,7 +200,7 @@ export class SandboxRunner {
           SANDBOX_WORKER_BOOTSTRAP,
         ],
         {
-          env: { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows' },
+          env: IS_WIN ? { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows' } : {},
           cwd: tmpdir(),
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -262,7 +261,7 @@ export class SandboxRunner {
           SANDBOX_WORKER_BOOTSTRAP,
         ],
         {
-          env: { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows' },
+          env: IS_WIN ? { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows' } : {},
           cwd: tmpdir(),
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],

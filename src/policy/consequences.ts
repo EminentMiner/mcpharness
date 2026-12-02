@@ -2,9 +2,10 @@
  * Fast bounded workspace snapshot and diff module for consequence tracking.
  */
 
-import { type Dirent, readdirSync, statSync } from 'node:fs'
+import { type Dirent, readdirSync, realpathSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, relative, resolve, sep } from 'node:path'
+import { foldPath } from '../platform.ts'
 
 export interface WorkspaceFileEntry {
   readonly size: number
@@ -26,11 +27,14 @@ export interface SnapshotDiff {
 }
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'dist'])
-const IS_WIN = process.platform === 'win32'
 
 function normPath(p: string): string {
   const r = resolve(p)
-  return IS_WIN ? r.toLowerCase() : r
+  try {
+    return foldPath(realpathSync.native(r))
+  } catch {
+    return foldPath(r)
+  }
 }
 
 function isUnder(path: string, root: string): boolean {

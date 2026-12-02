@@ -4,15 +4,15 @@
 
 import { type ChildProcess, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { TextDecoder } from 'node:util'
 import { HarnessError } from '../errors.ts'
+import { cleanToolEnv, defaultRgPath } from '../platform.ts'
 
 export function resolveRgPath(configRgPath?: string): string {
-  const p = configRgPath ?? join(process.env.LOCALAPPDATA ?? '', 'mcpharness', 'bin', 'rg.exe')
+  const p = configRgPath ?? defaultRgPath()
   if (!existsSync(p)) {
     throw new HarnessError(`Ripgrep binary not found at ${p}`, 'RG_UNAVAILABLE', {
-      hint: 'Ensure ripgrep is installed at LOCALAPPDATA\\mcpharness\\bin\\rg.exe or configured via mcph.config.json',
+      hint: 'Install ripgrep (Windows: LOCALAPPDATA\\mcpharness\\bin\\rg.exe; macOS: brew install ripgrep) or set rgPath in mcph.config.json',
     })
   }
   return p
@@ -25,14 +25,7 @@ export interface RgMatch {
 }
 
 function buildCleanRgEnv(): NodeJS.ProcessEnv {
-  return {
-    SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
-    ComSpec: process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe',
-    WINDIR: process.env.WINDIR ?? 'C:\\Windows',
-    TEMP: process.env.TEMP ?? 'C:\\Windows\\Temp',
-    TMP: process.env.TMP ?? 'C:\\Windows\\Temp',
-    PATH: '',
-  }
+  return cleanToolEnv()
 }
 
 export async function runRgSearch(options: {

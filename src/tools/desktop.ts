@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import type { DesktopInputParams, DesktopSidecar } from '../desktop/sidecar.ts'
 import { HarnessError } from '../errors.ts'
 import type { ToolDefinition } from '../types.ts'
+import { posixClipboardRead, posixClipboardWrite } from './host-posix.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -20,7 +21,11 @@ export interface DesktopGuardOptions {
 }
 
 /** Window-title fragments (lower case) of the owner's approval surfaces: consent popup + admin pages. */
-const OWNER_SURFACE_TITLES = ['mcph - approve connection', 'mcp harness admin'] as const
+const OWNER_SURFACE_TITLES = [
+  'mcph - approve connection',
+  'mcp harness admin',
+  'mcph admin',
+] as const
 
 /** Everything that changes state or injects input. `move` and `clipboard_get` are read-only. */
 const INPUT_ACTIONS: ReadonlySet<string> = new Set([
@@ -198,6 +203,14 @@ export function createDesktopTool(
         )
       }
 
+      if (action === 'clipboard_get' && process.platform !== 'win32') {
+        const clip = (await posixClipboardRead()).slice(0, 65_536)
+        return {
+          content: [{ type: 'text', text: clip || '(clipboard empty)' }],
+          structuredContent: { text: clip },
+        }
+      }
+
       if (action === 'clipboard_get') {
         const { stdout } = await execFileAsync(
           'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
@@ -224,7 +237,9 @@ export function createDesktopTool(
             hint: 'Truncate clipboard text to <= 65536 characters.',
           })
         }
-        if (clipText === '') {
+        if (process.platform !== 'win32') {
+          await posixClipboardWrite(clipText)
+        } else if (clipText === '') {
           await execFileAsync(
             'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
             [

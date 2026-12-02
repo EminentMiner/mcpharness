@@ -5,6 +5,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -24,13 +25,39 @@ export interface BuildNativeOptions {
 }
 
 /**
- * Ensure C# source files are compiled to a deterministic hash-named native binary.
+ * macOS/Linux: the helper is `native/posix/<name>.ts`, run by this Node. Returns a hash-named
+ * executable launcher in dataDir/bin, so callers spawn it exactly like the Windows .exe.
+ */
+export function ensurePosixHelper(name: string, dataDir: string): string {
+  const script = join(import.meta.dirname, 'posix', `${name}.ts`)
+  if (!existsSync(script)) {
+    throw new HarnessError(`No ${name} helper for ${process.platform}`, 'SPAWN_FAILED')
+  }
+  const q = (s: string) => `'${s.replaceAll("'", "'\\''")}'`
+  const body = `#!/bin/sh\nexec ${q(process.execPath)} ${q(script)} "$@"\n`
+  const hash = createHash('sha256').update(body).update(readFileSync(script)).digest('hex')
+  const binDir = join(dataDir, 'bin')
+  mkdirSync(binDir, { recursive: true })
+  const outPath = join(binDir, `${name}-${hash.slice(0, 12)}`)
+  if (!existsSync(outPath)) {
+    const tmp = `${outPath}.${process.pid}.tmp`
+    writeFileSync(tmp, body, { mode: 0o755 })
+    chmodSync(tmp, 0o755)
+    renameSync(tmp, outPath)
+  }
+  return outPath
+}
+
+/**
+ * Ensure C# source files are compiled to a deterministic hash-named native binary
+ * (on macOS/Linux: the equivalent Node helper, see ensurePosixHelper).
  */
 export function ensureNativeBinary(
   name: string,
   csFiles: readonly string[],
   options: BuildNativeOptions,
 ): string {
+  if (process.platform !== 'win32') return ensurePosixHelper(name, options.dataDir)
   const target = options.target ?? 'exe'
   const references = options.references ?? []
   const extraFlags = options.extraFlags ?? []

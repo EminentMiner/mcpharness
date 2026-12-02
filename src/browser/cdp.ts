@@ -4,8 +4,10 @@
 
 import { type ChildProcess, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HarnessError } from '../errors.ts'
+import { IS_MAC, IS_WIN } from '../platform.ts'
 
 export type CdpEventHandler = (params: Record<string, unknown>, sessionId?: string) => void
 
@@ -16,27 +18,48 @@ export interface CdpLaunchOptions {
 }
 
 /**
- * Resolves the Google Chrome or Microsoft Edge executable path on Windows / standard locations.
+ * Resolves Chrome, Edge or Chromium at the standard Windows, macOS and Linux install locations.
  */
 export function resolveChromeExecutable(explicitPath?: string): string {
   if (explicitPath && existsSync(explicitPath)) {
     return explicitPath
   }
 
-  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files'
-  const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)'
-  const localAppData =
-    process.env.LOCALAPPDATA ?? join(process.env.USERPROFILE ?? 'C:', 'AppData', 'Local')
-
-  const candidates = [
-    explicitPath,
-    join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-  ]
+  const candidates: (string | undefined)[] = [explicitPath]
+  if (IS_WIN) {
+    const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files'
+    const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)'
+    const localAppData =
+      process.env.LOCALAPPDATA ?? join(process.env.USERPROFILE ?? 'C:', 'AppData', 'Local')
+    candidates.push(
+      join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    )
+  } else if (IS_MAC) {
+    for (const base of ['/Applications', join(homedir(), 'Applications')]) {
+      for (const app of [
+        'Google Chrome.app/Contents/MacOS/Google Chrome',
+        'Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+        'Chromium.app/Contents/MacOS/Chromium',
+        'Brave Browser.app/Contents/MacOS/Brave Browser',
+        'Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        'Arc.app/Contents/MacOS/Arc',
+      ]) {
+        candidates.push(join(base, app))
+      }
+    }
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge',
+    )
+  }
 
   for (const candidate of candidates) {
     if (candidate && existsSync(candidate)) {

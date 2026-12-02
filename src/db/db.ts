@@ -2,10 +2,11 @@
  * SQLite database wrapper and transaction manager for mcph using node:sqlite.
  */
 
-import { mkdirSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { HarnessError } from '../errors.ts'
+import { IS_WIN } from '../platform.ts'
 
 /**
  * Encapsulates a SQLite DatabaseSync connection with transaction helpers and strict modes.
@@ -150,7 +151,13 @@ export class HarnessDb {
  * Open or create the database at dataDir/state.db.
  */
 export function openDatabase(dataDir: string): HarnessDb {
-  mkdirSync(dataDir, { recursive: true })
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   const dbPath = join(dataDir, 'state.db')
-  return new HarnessDb(dbPath)
+  const db = new HarnessDb(dbPath)
+  if (!IS_WIN && existsSync(dbPath)) {
+    try {
+      chmodSync(dbPath, 0o600)
+    } catch {}
+  }
+  return db
 }

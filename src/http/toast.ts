@@ -1,5 +1,7 @@
 /**
- * Windows WinRT Toast Notification helper.
+ * Owner-facing prompts: approval notifications and the connection consent dialog.
+ * Windows uses a WinRT toast and a MessageBox; macOS uses osascript (JavaScript for Automation).
+ * Caller text always travels in env vars, never in script source.
  */
 
 import { spawn } from 'node:child_process'
@@ -72,7 +74,11 @@ export function sendApprovalToast(options: ApprovalToastOptions): void {
     return
   }
 
-  const inv = buildApprovalToastInvocation(options)
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return
+  const inv =
+    process.platform === 'darwin'
+      ? buildMacNotification(options)
+      : buildApprovalToastInvocation(options)
   try {
     const child = spawn(inv.file, [...inv.args], {
       detached: true,
@@ -83,6 +89,28 @@ export function sendApprovalToast(options: ApprovalToastOptions): void {
     child.on('error', () => {})
     child.unref()
   } catch {}
+}
+
+/** JXA: shows a Notification Center banner from MCPH_NOTE_TITLE / MCPH_NOTE_TEXT. */
+const MAC_NOTIFY_JXA = `ObjC.import('stdlib')
+const app = Application.currentApplication()
+app.includeStandardAdditions = true
+app.displayNotification($.getenv('MCPH_NOTE_TEXT'), { withTitle: $.getenv('MCPH_NOTE_TITLE') })`
+
+/** Pure: the osascript invocation for a macOS approval notification. */
+export function buildMacNotification(options: ApprovalToastOptions): {
+  readonly file: string
+  readonly args: readonly string[]
+  readonly env: Readonly<Record<string, string>>
+} {
+  return {
+    file: '/usr/bin/osascript',
+    args: ['-l', 'JavaScript', '-e', MAC_NOTIFY_JXA],
+    env: {
+      MCPH_NOTE_TITLE: `mcph approval required [${dialogSafe(options.tier, 20)}]`,
+      MCPH_NOTE_TEXT: `${dialogSafe(options.toolName, 60)}: ${dialogSafe(options.summary, 160)} (open ${dialogSafe(options.adminUrl, 120)})`,
+    },
+  }
 }
 
 export interface ConsentDialogInfo {
@@ -106,6 +134,7 @@ try {
   Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+
 public static class McphConsentDialog
 {
     private const uint YesNo = 0x00000004;
@@ -113,8 +142,10 @@ public static class McphConsentDialog
     private const uint DefaultSecondButton = 0x00000100;
     private const uint SetForeground = 0x00010000;
     private const uint TopMost = 0x00040000;
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint style);
+
     public static int Show(string text, string caption)
     {
         return MessageBoxW(IntPtr.Zero, text, caption,
@@ -132,6 +163,30 @@ public static class McphConsentDialog
 `
 
 /**
+ * JXA consent dialog: Deny is the default button (Enter never approves); prints approve/deny,
+ * exits 2 on anything else (closed, timed out, no GUI session).
+ */
+const CONSENT_JXA = `ObjC.import('stdlib')
+const app = Application.currentApplication()
+app.includeStandardAdditions = true
+let out = ''
+try {
+  app.activate()
+  const r = app.displayDialog($.getenv('MCPH_CONSENT_TEXT'), {
+    withTitle: $.getenv('MCPH_CONSENT_TITLE'),
+    buttons: ['Deny', 'Approve'],
+    defaultButton: 'Deny',
+    cancelButton: 'Deny',
+    withIcon: 'caution',
+  })
+  out = r.buttonReturned === 'Approve' ? 'approve' : 'deny'
+} catch (e) {
+  out = e.errorNumber === -128 ? 'deny' : ''
+}
+if (!out) $.exit(2)
+out`
+
+/**
  * Strip format chars (BiDi overrides, zero-width) and control/line-separator chars, then cap length,
  * so a hostile client name cannot spoof the dialog layout.
  */
@@ -146,7 +201,7 @@ export function dialogSafe(value: string, max: number): string {
 /** Pure: the MessageBox body text for a consent request. */
 export function buildConsentDialogText(info: ConsentDialogInfo): string {
   return [
-    `A remote client wants access to this PC through mcph.`,
+    `A remote client wants access to this computer through mcph.`,
     ``,
     `Client: ${dialogSafe(info.clientName, 80)}`,
     `Client ID: ${dialogSafe(info.clientId, 80)}`,
@@ -166,7 +221,7 @@ export function buildConsentDialogText(info: ConsentDialogInfo): string {
 }
 
 /**
- * Show a blocking native Approve/Deny MessageBox on the owner's desktop. "No" is the default
+ * Show a blocking native Approve/Deny dialog (Windows MessageBox, macOS dialog) on the owner's desktop. "No" is the default
  * button so a stray Enter never approves. Resolves 'timeout' when timeoutMs elapses or the
  * optional signal aborts (the dialog process is killed in both cases).
  */
@@ -174,7 +229,8 @@ export function showConsentDialog(
   info: ConsentDialogInfo,
   opts: { readonly timeoutMs: number; readonly signal?: AbortSignal },
 ): Promise<ConsentDialogResult> {
-  if (process.env.MCPH_DISABLE_TOAST === '1' || process.platform !== 'win32') {
+  const mac = process.platform === 'darwin'
+  if (process.env.MCPH_DISABLE_TOAST === '1' || (process.platform !== 'win32' && !mac)) {
     return Promise.resolve('unavailable')
   }
 
@@ -190,6 +246,14 @@ export function showConsentDialog(
       opts.signal?.removeEventListener('abort', onAbort)
       try {
         child?.kill()
+        if (mac && child && child.exitCode === null) {
+          const toKill = child
+          setTimeout(() => {
+            try {
+              if (toKill.exitCode === null) toKill.kill('SIGKILL')
+            } catch {}
+          }, 500).unref()
+        }
       } catch {}
       resolve(result)
     }
@@ -198,13 +262,15 @@ export function showConsentDialog(
     let child: ReturnType<typeof spawn> | undefined
     try {
       child = spawn(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-EncodedCommand',
-          Buffer.from(CONSENT_PS_SCRIPT, 'utf16le').toString('base64'),
-        ],
+        mac ? '/usr/bin/osascript' : 'powershell.exe',
+        mac
+          ? ['-l', 'JavaScript', '-e', CONSENT_JXA]
+          : [
+              '-NoProfile',
+              '-NonInteractive',
+              '-EncodedCommand',
+              Buffer.from(CONSENT_PS_SCRIPT, 'utf16le').toString('base64'),
+            ],
         {
           stdio: ['ignore', 'pipe', 'ignore'],
           windowsHide: true,

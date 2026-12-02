@@ -14,13 +14,14 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { HarnessError } from '../errors.ts'
 import { resolveInRoots } from '../fs/paths.ts'
 import type { JobManager, JobMetrics } from '../jobs/jobs.ts'
-import type { ShellKind } from '../jobs/shell.ts'
+import { defaultShell, type ShellKind } from '../jobs/shell.ts'
 import {
   commitStage,
   createStage,
@@ -28,6 +29,7 @@ import {
   getStageDiff,
   type StageDiff,
 } from '../jobs/staging.ts'
+import { IS_WIN } from '../platform.ts'
 import {
   captureWorkspaceSnapshot,
   diffSnapshots,
@@ -94,6 +96,8 @@ function readSpillPage(
 }
 
 function formatConsequencesTrailer(metrics: JobMetrics | undefined, files: SnapshotDiff): string {
+  const fileDelta = `files: +${files.created.length} ~${files.modified.length} -${files.deleted.length}`
+  if (!metrics && process.platform !== 'win32') return `[consequences] ${fileDelta}`
   const procs = metrics?.totalProcesses ?? 0
   const cpuMs = metrics ? Math.round(metrics.userMs + metrics.kernelMs) : 0
   const peakMb = metrics ? (metrics.peakJobMemBytes / (1024 * 1024)).toFixed(1) : '0.0'
@@ -102,7 +106,7 @@ function formatConsequencesTrailer(metrics: JobMetrics | undefined, files: Snaps
 }
 
 function parseShellArg(raw: unknown): ShellKind {
-  if (raw === undefined) return 'powershell'
+  if (raw === undefined) return defaultShell()
   if (raw === 'powershell' || raw === 'cmd' || raw === 'bash') return raw
   throw new HarnessError(`Invalid shell: ${String(raw)}`, 'INVALID_ARGS', {
     hint: "Shell must be 'powershell', 'cmd', or 'bash'.",
@@ -172,6 +176,25 @@ export function buildElevationLauncher(ps1Path: string): {
   }
 }
 
+/** POSIX single-quoted shell word. */
+export function shQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`
+}
+
+/**
+ * macOS elevation: runs the script file (argv[0]) in bash as root through the system administrator
+ * password prompt. The exit code is appended so a failing command is still reported, not thrown.
+ */
+const POSIX_ELEVATE_JXA = `function run(argv) {
+  const app = Application.currentApplication()
+  app.includeStandardAdditions = true
+  const q = "'" + argv[0].split("'").join("'\\\\''") + "'"
+  return app.doShellScript('/bin/bash ' + q + ' 2>&1; echo "__MCPH_EXIT=$?"', {
+    administratorPrivileges: true,
+    alteringLineEndings: false,
+  })
+}`
+
 /**
  * One-line hint for a failed command whose failure is a known shell pitfall, not a real error.
  * Adapted from Chat On Steroids `exec-hints.ts` (MIT). Empty when nothing applies.
@@ -206,8 +229,9 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
   return {
     name: 'exec',
     title: 'Execute Shell Command',
-    description:
-      'Run shell commands (run), concurrent checks (checks), manage background jobs (poll, stdin, kill, list), or commit/discard staged edits. Default shell is PowerShell: inline code with nested quotes (python -c "...", node -e "...") gets mangled, so write a script file first (code_patch files) and run that.',
+    description: IS_WIN
+      ? 'Run shell commands (run), concurrent checks (checks), manage background jobs (poll, stdin, kill, list), or commit/discard staged edits. Default shell is PowerShell: inline code with nested quotes (python -c "...", node -e "...") gets mangled, so write a script file first (code_patch files) and run that.'
+      : 'Run shell commands (run), concurrent checks (checks), manage background jobs (poll, stdin, kill, list), or commit/discard staged edits. Default shell is bash (/bin/bash --noprofile --norc; note macOS ships GNU bash 3.2). For complex multiline scripts, write a script file first (code_patch files) and run that.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -234,7 +258,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         shell: {
           type: 'string',
           enum: ['powershell', 'cmd', 'bash'],
-          description: 'Target shell (default powershell)',
+          description: 'Target shell (default powershell on Windows, bash on macOS)',
         },
         cwd: {
           type: 'string',
@@ -266,7 +290,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         elevated: {
           type: 'boolean',
           description:
-            'Run command with Windows Administrator (UAC) elevation after Plane B approval',
+            'Run command with administrator rights (Windows UAC prompt, macOS password prompt) after Plane B approval',
         },
         stdin: {
           type: 'string',
@@ -524,6 +548,68 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           throw new HarnessError(`Working directory not found: ${realCwd}`, 'FS_NOT_FOUND', {
             hint: 'Ensure cwd points to an existing directory.',
           })
+        }
+
+        if (args.elevated === true && process.platform !== 'win32') {
+          if (process.platform !== 'darwin') {
+            throw new HarnessError(
+              'Elevated command prompts are supported on Windows and macOS only.',
+              'INVALID_ARGS',
+            )
+          }
+          const spillDir = join(config.dataDir, 'spill')
+          mkdirSync(spillDir, { recursive: true, mode: 0o700 })
+          const shPath = join(spillDir, `elev-${randomUUID().replaceAll('-', '').slice(0, 12)}.sh`)
+          const envExports = Object.entries(env)
+            .map(([k, v]) => `export ${k}=${shQuote(v)}`)
+            .join('\n')
+          const scriptText = [
+            ...(envExports ? [envExports] : []),
+            `cd -- ${shQuote(realCwd)} || exit 1`,
+            command,
+            '',
+          ].join('\n')
+          const fd = openSync(shPath, 'wx', 0o600)
+          try {
+            writeSync(fd, Buffer.from(scriptText, 'utf8'))
+          } finally {
+            closeSync(fd)
+          }
+          try {
+            const { stdout } = await execFileAsync(
+              '/usr/bin/osascript',
+              ['-l', 'JavaScript', '-e', POSIX_ELEVATE_JXA, shPath],
+              { timeout: (timeoutS ?? 120) * 1000, maxBuffer: 16 * 1024 * 1024 },
+            )
+            const m = /\n?__MCPH_EXIT=(\d+)\s*$/.exec(stdout)
+            const exitCode = m ? Number(m[1]) : 0
+            const rawOutput = m ? stdout.slice(0, m.index) : stdout
+            const cleaned = collapseCarriageReturns(stripDangerousAnsi(rawOutput))
+            const output = shapeOutput(
+              cleaned,
+              Math.max(1024, maxBytes - NOTICE_RESERVE_BYTES),
+              'elevated',
+            )
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `Elevated command settled (exit code ${exitCode})\n\n${output}`,
+                },
+              ],
+              structuredContent: { status: 'exited', exitCode, elevated: true, output },
+            }
+          } catch (err) {
+            throw new HarnessError(
+              `Elevated command was not run: ${err instanceof Error ? err.message : String(err)}`,
+              'APPROVAL_DENIED',
+              { hint: 'The owner cancelled or failed the macOS administrator password prompt.' },
+            )
+          } finally {
+            try {
+              unlinkSync(shPath)
+            } catch {}
+          }
         }
 
         if (args.elevated === true) {

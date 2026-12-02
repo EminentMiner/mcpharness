@@ -14,17 +14,28 @@ import {
   statSync,
 } from 'node:fs'
 import os from 'node:os'
-import { basename, dirname, extname, join, resolve } from 'node:path'
+import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import { gitStatus, gitTopLevel } from '../fs/git.ts'
 import { resolveInRoots } from '../fs/paths.ts'
+import { IS_WIN } from '../platform.ts'
 import { fitToBudget, TOOL_RESULT_BUDGET_BYTES } from '../retention/budget.ts'
 import { discoverSkills, loadWorkspaceInstructions, searchSkills } from '../skills/skills.ts'
 import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 import { computeFileSha256Stream, inspectBinaryHeader, inspectTabularText } from './file_inspect.ts'
 import { formatAge, getHandoff, type HandoffRow, listTasks } from './handoff.ts'
+import {
+  posixClipboardRead,
+  posixClipboardWrite,
+  posixEventLogs,
+  posixNetDiag,
+  posixOpen,
+  posixPorts,
+  posixProcesses,
+  posixSystemInfo,
+} from './host-posix.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -155,6 +166,30 @@ const BLOCKED_OPEN_EXTS = new Set([
   '.jar',
   '.psm1',
   '.psd1',
+  '.app',
+  '.command',
+  '.tool',
+  '.sh',
+  '.zsh',
+  '.bash',
+  '.csh',
+  '.py',
+  '.rb',
+  '.pl',
+  '.pkg',
+  '.mpkg',
+  '.dmg',
+  '.workflow',
+  '.action',
+  '.terminal',
+  '.scpt',
+  '.scptd',
+  '.applescript',
+  '.inetloc',
+  '.webloc',
+  '.fileloc',
+  '.mobileconfig',
+  '.prefpane',
 ])
 
 function expandUserTarget(raw: string): string {
@@ -163,6 +198,12 @@ function expandUserTarget(raw: string): string {
   if (out === '~') return profile
   if (out.startsWith('~/') || out.startsWith('~\\')) {
     out = join(profile, out.slice(2))
+  }
+  if (!IS_WIN) {
+    out = out.replace(
+      /\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g,
+      (m, a?: string, b?: string) => process.env[(a ?? b) as string] ?? m,
+    )
   }
   return out.replace(/%([^%]+)%/g, (_, key: string) => process.env[key] ?? `%${key}%`)
 }
@@ -199,6 +240,7 @@ export function findFuzzyWorkspaceDir(rawTarget: string, cwd: string): string | 
     join(profile, 'Desktop'),
     join(profile, 'Documents'),
     join(profile, 'Projects'),
+    join(profile, 'Developer'),
     join(profile, 'source', 'repos'),
     join(profile, 'OneDrive', 'Desktop'),
     join(profile, 'OneDrive', 'Documents'),
@@ -229,9 +271,9 @@ export function findFuzzyWorkspaceDir(rawTarget: string, cwd: string): string | 
       )
       const normName = normalizeFuzzy(entry.name)
       const isLocal =
-        full.toLowerCase().startsWith(`${resolvedCwd.toLowerCase()}\\`) ||
+        full.toLowerCase().startsWith(`${resolvedCwd.toLowerCase()}${sep}`) ||
         (parentCwd !== dirname(parentCwd) &&
-          full.toLowerCase().startsWith(`${parentCwd.toLowerCase()}\\`))
+          full.toLowerCase().startsWith(`${parentCwd.toLowerCase()}${sep}`))
       const localBoost = isLocal ? 20 : 0
       if (normRel === normalizedQuery || normName === normalizedQuery) {
         matches.push({ path: full, score: 100 + localBoost })
@@ -346,6 +388,12 @@ const SYSTEM_PROCESS_NAMES = new Set([
   'wininit',
   'spoolsv',
   'mdnsresponder',
+  'rapportd',
+  'controlcenter',
+  'airplayxpchelper',
+  'sharingd',
+  'identityservicesd',
+  'launchd',
 ])
 
 function isSystemPortRow(row: PortRow): boolean {
@@ -443,6 +491,9 @@ export function parseToolVersion(output: string): string | null {
 const STORE_STUB_MESSAGE =
   /was not found; run without arguments to install from the Microsoft Store/i
 const WINDOWS_APPS_PATH = /[\\/]Microsoft[\\/]WindowsApps[\\/]/i
+const MAC_STUB_MESSAGE =
+  /Unable to locate a Java Runtime|No developer tools were found|xcode-select: error: tool|requires xcode, but active developer directory/i
+const MAC_SYSTEM_BIN_PATH = /^\/usr\/bin\//
 
 export interface ToolchainProbeOutcome {
   /** Exit code, or null when the process did not exit normally (missing, timed out, killed). */
@@ -453,7 +504,7 @@ export interface ToolchainProbeOutcome {
 
 /**
  * Classifies a probe run of a toolchain executable. A WindowsApps path (App Execution Alias)
- * that prints the Store install prompt, or whose probe fails or times out, is the Store stub.
+ * or macOS `/usr/bin` Apple shim that prints an install prompt, or whose probe fails, is a stub.
  */
 export function classifyToolchainProbe(
   path: string,
@@ -461,9 +512,14 @@ export function classifyToolchainProbe(
 ): { readonly version: string | null; readonly stub: boolean } {
   const output = probe.output.replaceAll('\0', '')
   const storeMessage = STORE_STUB_MESSAGE.test(output)
+  const macStubMessage = MAC_STUB_MESSAGE.test(output)
   const version =
-    probe.exitCode === 0 && !probe.timedOut && !storeMessage ? parseToolVersion(output) : null
-  const stub = WINDOWS_APPS_PATH.test(path) && (storeMessage || version === null)
+    probe.exitCode === 0 && !probe.timedOut && !storeMessage && !macStubMessage
+      ? parseToolVersion(output)
+      : null
+  const stub =
+    (WINDOWS_APPS_PATH.test(path) && (storeMessage || version === null)) ||
+    (MAC_SYSTEM_BIN_PATH.test(path) && macStubMessage)
   return { version, stub }
 }
 
@@ -473,6 +529,7 @@ const TOOL_VERSION_ARGS: Readonly<Record<string, readonly string[]>> = {
   ffprobe: ['-version'],
   magick: ['-version'],
   java: ['-version'],
+  xcodebuild: ['-version'],
   adb: ['version'],
   'nvidia-smi': ['--query-gpu=driver_version', '--format=csv,noheader'],
 }
@@ -530,7 +587,7 @@ export function createHostTool(config: McphConfig, db?: HarnessDb): ToolDefiniti
     name: 'host',
     title: 'Host & Workspace Control',
     description:
-      'Full-computer Windows 11 host tool: switch workspace (switch_workspace), inspect OS/hardware/toolchains (system_info), network diagnostics (net_diag), list processes/ports, inspect binary/media/SQLite/tabular metadata (file_info), read event logs, access clipboard, or open files/URLs.',
+      'Full-computer host tool (Windows or macOS): switch workspace (switch_workspace), inspect OS/hardware/toolchains (system_info), network diagnostics (net_diag), list processes/ports, inspect binary/media/SQLite/tabular metadata (file_info), read event logs, access clipboard, or open files/URLs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -713,8 +770,10 @@ export function createHostTool(config: McphConfig, db?: HarnessDb): ToolDefiniti
       }
 
       if (action === 'system_info') {
-        const psData = (await runPowerShellJson(
-          `
+        const psData = !IS_WIN
+          ? await posixSystemInfo()
+          : ((await runPowerShellJson(
+              `
 $drives = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free -or $null -ne $_.Used } | ForEach-Object {
   $tot = if ($null -ne $_.Free -and $null -ne $_.Used) { $_.Free + $_.Used } else { $null }
   $freePct = if ($null -ne $_.Free -and $null -ne $_.Used -and $tot -gt 0) { [math]::Round(($_.Free / $tot) * 100, 1) } else { $null }
@@ -890,8 +949,8 @@ $sysOut = [ordered]@{
 if ($androidSdk) { $sysOut['androidSdk'] = $androidSdk }
 [pscustomobject]$sysOut | ConvertTo-Json -Depth 6
           `,
-          10000,
-        )) as Record<string, unknown>
+              10000,
+            )) as Record<string, unknown>)
 
         const cpus = os.cpus()
         const totalMem = os.totalmem()
@@ -925,8 +984,10 @@ if ($androidSdk) { $sysOut['androidSdk'] = $androidSdk }
       }
 
       if (action === 'net_diag') {
-        const psData = (await runPowerShellJson(
-          `
+        const psData = !IS_WIN
+          ? await posixNetDiag()
+          : ((await runPowerShellJson(
+              `
 $adapters = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object Name, InterfaceDescription, LinkSpeed, MacAddress, MtuSize)
 $ipCfg = @(Get-NetIPConfiguration | Where-Object { $null -ne $_.IPv4Address } | ForEach-Object {
   [pscustomobject]@{
@@ -1023,8 +1084,8 @@ $diagObj = [ordered]@{
 if ($dnsError) { $diagObj['dnsError'] = $dnsError }
 [pscustomobject]$diagObj | ConvertTo-Json -Depth 5
           `,
-          15000,
-        )) as Record<string, unknown>
+              15000,
+            )) as Record<string, unknown>)
 
         return {
           content: [{ type: 'text', text: JSON.stringify(psData, null, 2) }],
@@ -1036,8 +1097,10 @@ if ($dnsError) { $diagObj['dnsError'] = $dnsError }
         const filter = typeof args.filter === 'string' ? args.filter.trim() : ''
         const limit = typeof args.limit === 'number' ? Math.min(100, Math.max(1, args.limit)) : 25
         const sortBy = args.sort_by === 'cpu' ? 'CPU' : 'WorkingSet64'
-        const psData = (await runPowerShellJson(
-          `
+        const psData = !IS_WIN
+          ? await posixProcesses(filter, limit, sortBy === 'CPU' ? 'cpu' : 'mem')
+          : ((await runPowerShellJson(
+              `
 $filter = [string]$env:MCPH_ARG_FILTER
 $procs = Get-Process | Where-Object { $filter -eq '' -or $_.ProcessName -like ('*' + $filter + '*') } |
   Sort-Object ${sortBy} -Descending | Select-Object -First ${limit} |
@@ -1056,9 +1119,9 @@ $procs = Get-Process | Where-Object { $filter -eq '' -or $_.ProcessName -like ('
   }
 [pscustomobject]@{ processes = @($procs) } | ConvertTo-Json -Depth 3
           `,
-          8000,
-          { MCPH_ARG_FILTER: filter },
-        )) as Record<string, unknown>
+              8000,
+              { MCPH_ARG_FILTER: filter },
+            )) as Record<string, unknown>)
 
         const bounded = boundedHostPayload(psData, ['processes'])
         return {
@@ -1074,8 +1137,10 @@ $procs = Get-Process | Where-Object { $filter -eq '' -or $_.ProcessName -like ('
         ].filter((p): p is number => Number.isInteger(p) && p >= 1 && p <= 65535)
         const ports = [...new Set(requestedPorts)]
         const proto = args.proto === 'udp' || args.proto === 'all' ? args.proto : 'tcp'
-        const raw = (await runPowerShellJson(
-          `
+        const raw = !IS_WIN
+          ? await posixPorts()
+          : ((await runPowerShellJson(
+              `
 $pMap = @{}
 $pPathMap = @{}
 Get-Process | ForEach-Object {
@@ -1107,8 +1172,8 @@ $udpAll = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue |
 
 [pscustomobject]@{ tcp = $tcpAll; udp = $udpAll } | ConvertTo-Json -Depth 4
           `,
-          8000,
-        )) as { tcp?: unknown; udp?: unknown }
+              8000,
+            )) as { tcp?: unknown; udp?: unknown })
         const toRows = (value: unknown): PortRow[] =>
           (Array.isArray(value) ? value : [value]).filter(
             (r): r is PortRow =>
@@ -1192,8 +1257,14 @@ $udpAll = @(Get-NetUDPEndpoint -ErrorAction SilentlyContinue |
                 : 0
         const limit = typeof args.limit === 'number' ? Math.min(100, Math.max(1, args.limit)) : 15
         const hours = typeof args.hours === 'number' ? Math.min(720, Math.max(1, args.hours)) : 0
-        const psData = (await runPowerShellJson(
-          `
+        const psData = !IS_WIN
+          ? await posixEventLogs(
+              typeof args.level === 'string' ? args.level : undefined,
+              limit,
+              hours,
+            )
+          : ((await runPowerShellJson(
+              `
 $filter = @{ LogName = '${logName}' }
 if (${levelNum} -gt 0) { $filter.Level = ${levelNum} }
 if (${hours} -gt 0) { $filter.StartTime = (Get-Date).AddHours(-${hours}) }
@@ -1227,8 +1298,8 @@ $outObj = [ordered]@{ logName = '${logName}'; count = $events.Count; events = $e
 if ($errMsg) { $outObj['error'] = $errMsg }
 [pscustomobject]$outObj | ConvertTo-Json -Depth 3
           `,
-          10000,
-        )) as Record<string, unknown>
+              10000,
+            )) as Record<string, unknown>)
 
         const bounded = boundedHostPayload(psData, ['events'])
         return {
@@ -1238,10 +1309,12 @@ if ($errMsg) { $outObj['error'] = $errMsg }
       }
 
       if (action === 'clipboard_read') {
-        const psData = (await runPowerShellJson(
-          `[pscustomobject]@{ text = (Get-Clipboard -Raw -ErrorAction SilentlyContinue) } | ConvertTo-Json`,
-          4000,
-        )) as { text?: string | null }
+        const psData = !IS_WIN
+          ? { text: await posixClipboardRead() }
+          : ((await runPowerShellJson(
+              `[pscustomobject]@{ text = (Get-Clipboard -Raw -ErrorAction SilentlyContinue) } | ConvertTo-Json`,
+              4000,
+            )) as { text?: string | null })
         const text = psData.text ?? ''
         return {
           content: [{ type: 'text', text }],
@@ -1252,16 +1325,20 @@ if ($errMsg) { $outObj['error'] = $errMsg }
       if (action === 'clipboard_write') {
         const text = typeof args.text === 'string' ? args.text : ''
         if (text === '') {
-          await runPowerShellJson(
-            `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear(); '{}'`,
-            4000,
-          )
+          if (!IS_WIN) await posixClipboardWrite(text)
+          else
+            await runPowerShellJson(
+              `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear(); '{}'`,
+              4000,
+            )
         } else {
           const b64 = Buffer.from(text, 'utf8').toString('base64')
-          await runPowerShellJson(
-            `$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); Set-Clipboard -Value $t; '{}'`,
-            4000,
-          )
+          if (!IS_WIN) await posixClipboardWrite(text)
+          else
+            await runPowerShellJson(
+              `$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); Set-Clipboard -Value $t; '{}'`,
+              4000,
+            )
         }
         return {
           content: [
@@ -1278,12 +1355,15 @@ if ($errMsg) { $outObj['error'] = $errMsg }
         })
       }
       if (/^https?:\/\//i.test(rawTarget)) {
-        const inv = buildStartProcessInvocation(rawTarget)
-        await execFileAsync('powershell.exe', inv.args, {
-          windowsHide: true,
-          timeout: 5000,
-          env: { ...process.env, ...inv.env },
-        })
+        if (!IS_WIN) await posixOpen(rawTarget)
+        else {
+          const inv = buildStartProcessInvocation(rawTarget)
+          await execFileAsync('powershell.exe', inv.args, {
+            windowsHide: true,
+            timeout: 5000,
+            env: { ...process.env, ...inv.env },
+          })
+        }
         return {
           content: [{ type: 'text', text: `Opened URL: ${rawTarget}` }],
           structuredContent: { opened: rawTarget },
@@ -1297,9 +1377,12 @@ if ($errMsg) { $outObj['error'] = $errMsg }
         )
       }
 
-      const streamColon = rawTarget.indexOf(':', /^[a-zA-Z]:/.test(rawTarget) ? 2 : 0)
-      const withoutStream = streamColon >= 0 ? rawTarget.slice(0, streamColon) : rawTarget
-      const cleanedTarget = withoutStream.trim().replace(/[.\s]+$/, '')
+      let cleanedTarget = rawTarget
+      if (IS_WIN) {
+        const streamColon = rawTarget.indexOf(':', /^[a-zA-Z]:/.test(rawTarget) ? 2 : 0)
+        const withoutStream = streamColon >= 0 ? rawTarget.slice(0, streamColon) : rawTarget
+        cleanedTarget = withoutStream.trim().replace(/[.\s]+$/, '')
+      }
       const resolved = resolveInRoots(cleanedTarget, ctx.cwd, config.roots, false)
       const ext = extname(resolved).toLowerCase()
       if (BLOCKED_OPEN_EXTS.has(ext)) {
@@ -1314,12 +1397,25 @@ if ($errMsg) { $outObj['error'] = $errMsg }
           hint: 'Verify the target path exists before opening.',
         })
       }
-      const inv = buildStartProcessInvocation(resolved)
-      await execFileAsync('powershell.exe', inv.args, {
-        windowsHide: true,
-        timeout: 5000,
-        env: { ...process.env, ...inv.env },
-      })
+      if (!IS_WIN) {
+        const st = statSync(resolved)
+        if (st.isFile() && (st.mode & 0o111) !== 0) {
+          throw new HarnessError(
+            `Refusing to open executable file via open_path: ${resolved}`,
+            'INVALID_ARGS',
+            { hint: 'Use exec to run executables safely.' },
+          )
+        }
+      }
+      if (!IS_WIN) await posixOpen(resolved)
+      else {
+        const inv = buildStartProcessInvocation(resolved)
+        await execFileAsync('powershell.exe', inv.args, {
+          windowsHide: true,
+          timeout: 5000,
+          env: { ...process.env, ...inv.env },
+        })
+      }
       return {
         content: [{ type: 'text', text: `Opened path: ${resolved}` }],
         structuredContent: { opened: resolved },

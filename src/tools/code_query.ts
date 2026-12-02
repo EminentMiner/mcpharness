@@ -4,7 +4,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
-import { basename, extname, resolve } from 'node:path'
+import { basename, extname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
@@ -343,13 +343,34 @@ function takeLinesWithinBudget(
 }
 
 /** Content budget for a read op, leaving room for its path, version and cursor fields. */
-function readBudget(perOpBudget: number): number {
-  return Math.max(128, perOpBudget - READ_OP_RESERVE)
+function readBudget(perOpBudget: number, pathBytes = 0): number {
+  return Math.max(128, perOpBudget - READ_OP_RESERVE - pathBytes)
+}
+
+const jsonBytes = (v: string): number => Buffer.byteLength(JSON.stringify(v))
+
+/**
+ * Lines for a read op within its share. The variable-length paths are paid out of the share:
+ * resolvedPath always, and a spill_path (dataDir/spill/<session>/<id>-read-...txt) only when the
+ * file does not fit, so long absolute paths (macOS temp dirs, deep projects) never push the JSON
+ * past its budget while files that fit stay complete.
+ */
+function takeReadChunk(
+  lines: readonly string[],
+  perOpBudget: number,
+  resolved: string,
+  dataDir: string | undefined,
+  sessionId: string,
+): ReturnType<typeof takeLinesWithinBudget> {
+  const whole = takeLinesWithinBudget(lines, readBudget(perOpBudget, jsonBytes(resolved)))
+  if (lines.length <= whole.count && !whole.cutLine) return whole
+  const spillBytes = dataDir ? jsonBytes(join(dataDir, 'spill', sessionId)) + 64 : 0
+  return takeLinesWithinBudget(lines, readBudget(perOpBudget, jsonBytes(resolved) + spillBytes))
 }
 
 /** Secret-looking file names, mirroring the policy gate's secret-file rules for direct reads. */
 const SECRET_NAME_RE =
-  /^(?:\.env(?!\.(?:example|sample|template)$)|id_(?:rsa|ed25519|ecdsa)|\.npmrc$|\.pypirc$|\.netrc$|logins\.json$|key4\.db$|login data$|cookies$|web data$|.*\.(?:pem|key|pfx|p12|kdbx)$)/i
+  /^(?:\.env(?!\.(?:example|sample|template)$)|id_(?:rsa|ed25519|ecdsa|dsa|xmss)|\.npmrc$|\.pypirc$|\.netrc$|logins\.json$|key4\.db$|login data$|cookies(?:\.binarycookies)?$|web data$|.*\.(?:pem|key|pfx|p12|p8|kdbx|keychain|keychain-db)$)/i
 
 /**
  * Drops recursive-listing results that point at protected or secret files.
@@ -363,7 +384,14 @@ function omitProtectedPaths<T>(
 ): { readonly kept: readonly T[]; readonly omitted: number } {
   const kept = items.filter((item) => {
     const abs = resolve(base, pathOf(item))
-    return !(SECRET_NAME_RE.test(basename(abs)) || isSelfProtected(abs, dataDir))
+    const norm = abs.replace(/\\/g, '/').toLowerCase()
+    const isSecretDir =
+      norm.includes('/library/keychains/') ||
+      norm.includes('/library/cookies/') ||
+      norm.endsWith('/.aws/credentials') ||
+      norm.endsWith('/.kube/config') ||
+      norm.endsWith('/.config/gh/hosts.yml')
+    return !(SECRET_NAME_RE.test(basename(abs)) || isSecretDir || isSelfProtected(abs, dataDir))
   })
   return { kept, omitted: items.length - kept.length }
 }
@@ -417,7 +445,7 @@ function readDemandBytes(
       typeof opDef.end_line === 'number' && Number.isInteger(opDef.end_line)
         ? Math.min(lines.length, opDef.end_line)
         : lines.length
-    let cost = READ_OP_RESERVE
+    let cost = READ_OP_RESERVE + jsonBytes(resolved)
     for (const line of lines.slice(startLine - 1, endLine)) {
       cost += byteLength(JSON.stringify(line)) + 2
     }
@@ -981,7 +1009,13 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
                 }
               }
               const actualStart = Math.max(1, startLineReq)
-              const chunk = takeLinesWithinBudget(res.lines, readBudget(perOpBudget))
+              const chunk = takeReadChunk(
+                res.lines,
+                perOpBudget,
+                resolved,
+                deps.dataDir,
+                ctx.sessionId,
+              )
               const shownEnd = chunk.count > 0 ? actualStart + chunk.count - 1 : actualStart - 1
               const more = res.lines.length > chunk.count || chunk.cutLine
               return {
@@ -1049,7 +1083,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
               : lines.length
 
           const sliced = lines.slice(startLine - 1, endLine)
-          const chunk = takeLinesWithinBudget(sliced, readBudget(perOpBudget))
+          const chunk = takeReadChunk(sliced, perOpBudget, resolved, deps.dataDir, ctx.sessionId)
           const shownEnd = chunk.count > 0 ? startLine + chunk.count - 1 : startLine - 1
           const more = sliced.length > chunk.count || chunk.cutLine
           const spill =
