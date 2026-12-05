@@ -161,11 +161,19 @@ export function parseWlrRandrMonitors(text: string): LinuxMonitor[] {
     if (!mode?.[1] || !mode[2]) continue
     const pos = /Position:\s*(-?\d+),(-?\d+)/i.exec(block)
     const sc = /Scale:\s*([\d.]+)/i.exec(block)
-    const width = Number(mode[1])
-    const height = Number(mode[2])
+    const transform = /Transform:\s*(\S+)/i.exec(block)?.[1]?.toLowerCase() ?? 'normal'
+    const scale = sc?.[1] && Number(sc[1]) > 0 ? Number(sc[1]) : 1
+    const physicalWidth = Number(mode[1])
+    const physicalHeight = Number(mode[2])
+    const rotated =
+      transform === '90' ||
+      transform === '270' ||
+      transform === 'flipped-90' ||
+      transform === 'flipped-270'
+    const width = Math.max(1, Math.round((rotated ? physicalHeight : physicalWidth) / scale))
+    const height = Math.max(1, Math.round((rotated ? physicalWidth : physicalHeight) / scale))
     const x = pos?.[1] ? Number(pos[1]) : 0
     const y = pos?.[2] ? Number(pos[2]) : 0
-    const scale = sc?.[1] && Number(sc[1]) > 0 ? Number(sc[1]) : 1
     monitors.push({
       index: monitors.length,
       x,
@@ -298,6 +306,14 @@ async function activeX11WindowId(): Promise<number | undefined> {
 
 export type LinuxWindowVisibility = 'full' | 'unavailable'
 
+export function linuxWindowVisibility(
+  wayland: boolean,
+  x11: boolean,
+  wmctrlAvailable: boolean,
+): LinuxWindowVisibility {
+  return !wayland && x11 && wmctrlAvailable ? 'full' : 'unavailable'
+}
+
 /** Fails closed when X11 window enumeration is unavailable so protected windows cannot be bypassed. */
 export function assertLinuxWindowVisibility(
   visibility: LinuxWindowVisibility,
@@ -306,7 +322,7 @@ export function assertLinuxWindowVisibility(
   if (visibility !== 'full') {
     throw new DeskLinuxError(
       'DESK_UNAVAILABLE',
-      `${context} refused: Linux window enumeration is unavailable (requires X11 with wmctrl) so protected windows cannot be verified.`,
+      `${context} refused: native Linux window visibility is unavailable. Protected windows cannot be verified, so capture is blocked. Capture is not supported on Wayland; on X11 install wmctrl.`,
     )
   }
 }
@@ -315,18 +331,17 @@ async function listWindows(): Promise<{
   readonly windows: LinuxWindow[]
   readonly visibility: LinuxWindowVisibility
 }> {
-  const { x11 } = assertDisplaySession()
-  if (x11) {
-    const wmctrl = findBin('wmctrl')
-    if (wmctrl) {
-      try {
-        const [out, activeId] = await Promise.all([
-          runBin(wmctrl, ['-lpGx'], 5000),
-          activeX11WindowId(),
-        ])
-        return { windows: parseWmctrlWindows(out, activeId), visibility: 'full' }
-      } catch {}
-    }
+  const { wayland, x11 } = assertDisplaySession()
+  const wmctrl = !wayland && x11 ? findBin('wmctrl') : undefined
+  const visibility = linuxWindowVisibility(wayland, x11, Boolean(wmctrl))
+  if (visibility === 'full' && wmctrl) {
+    try {
+      const [out, activeId] = await Promise.all([
+        runBin(wmctrl, ['-lpGx'], 5000),
+        activeX11WindowId(),
+      ])
+      return { windows: parseWmctrlWindows(out, activeId), visibility: 'full' }
+    } catch {}
   }
   return { windows: [], visibility: 'unavailable' }
 }
@@ -524,6 +539,7 @@ async function processCapturedImage(
 async function captureLinux(p: Record<string, unknown>): Promise<Record<string, unknown>> {
   const [monitors, winResult] = await Promise.all([listMonitors(), listWindows()])
   const { windows, visibility } = winResult
+  assertLinuxWindowVisibility(visibility, 'Linux screen and window capture')
   const mode = String(p.action ?? 'screen')
   const requestedFormat: 'png' | 'jpeg' = p.format === 'png' ? 'png' : 'jpeg'
   const rawMaxDim = typeof p.maxDim === 'number' && Number.isFinite(p.maxDim) ? p.maxDim : 1280

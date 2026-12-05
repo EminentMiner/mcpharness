@@ -957,30 +957,56 @@ export async function posixEventLogs(
 
 const UTF8_ENV = () => ({ ...process.env, LANG: 'en_US.UTF-8', LC_CTYPE: 'en_US.UTF-8' })
 
-function resolveLinuxClipboard(
+export function resolveLinuxClipboardCandidates(
   mode: 'read' | 'write',
-): { file: string; args: string[] } | undefined {
-  const tryWayland = (): { file: string; args: string[] } | undefined => {
-    if (!process.env.WAYLAND_DISPLAY) return undefined
-    if (mode === 'read') {
-      const bin = findExisting(['/usr/bin/wl-paste', '/usr/local/bin/wl-paste', '/bin/wl-paste'])
-      return bin ? { file: bin, args: ['--no-newline'] } : undefined
-    }
-    const bin = findExisting(['/usr/bin/wl-copy', '/usr/local/bin/wl-copy', '/bin/wl-copy'])
-    return bin ? { file: bin, args: [] } : undefined
+  env: NodeJS.ProcessEnv = process.env,
+): { file: string; args: string[] }[] {
+  const candidates: { file: string; args: string[] }[] = []
+  if (env.WAYLAND_DISPLAY) {
+    const wayland = findExisting(
+      mode === 'read'
+        ? ['/usr/bin/wl-paste', '/usr/local/bin/wl-paste', '/bin/wl-paste']
+        : ['/usr/bin/wl-copy', '/usr/local/bin/wl-copy', '/bin/wl-copy'],
+    )
+    if (wayland) candidates.push({ file: wayland, args: mode === 'read' ? ['--no-newline'] : [] })
   }
-  const tryX11 = (): { file: string; args: string[] } | undefined => {
+  if (env.DISPLAY) {
     const xclip = findExisting(['/usr/bin/xclip', '/usr/local/bin/xclip', '/bin/xclip'])
     if (xclip) {
-      return { file: xclip, args: ['-selection', 'clipboard', mode === 'read' ? '-o' : '-i'] }
+      candidates.push({
+        file: xclip,
+        args: ['-selection', 'clipboard', mode === 'read' ? '-o' : '-i'],
+      })
     }
     const xsel = findExisting(['/usr/bin/xsel', '/usr/local/bin/xsel', '/bin/xsel'])
     if (xsel) {
-      return { file: xsel, args: ['--clipboard', mode === 'read' ? '--output' : '--input'] }
+      candidates.push({
+        file: xsel,
+        args: ['--clipboard', mode === 'read' ? '--output' : '--input'],
+      })
     }
-    return undefined
   }
-  return tryWayland() ?? tryX11()
+  return candidates
+}
+
+/** Tries each backend in order. An empty Wayland clipboard is an answer, not a reason to fall back. */
+export async function readClipboardFrom(
+  candidates: readonly { file: string; args: string[] }[],
+): Promise<string> {
+  for (const tool of candidates) {
+    try {
+      const { stdout } = await execFileAsync(tool.file, tool.args, {
+        timeout: 4000,
+        maxBuffer: 32 * 1024 * 1024,
+        env: UTF8_ENV(),
+      })
+      return stdout
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? '')
+      if (/nothing is copied|no selection/i.test(stderr)) return ''
+    }
+  }
+  return ''
 }
 
 export async function posixClipboardRead(): Promise<string> {
@@ -988,21 +1014,19 @@ export async function posixClipboardRead(): Promise<string> {
     return await tryRun('/usr/bin/pbpaste', [], 4000, UTF8_ENV())
   }
   if (process.platform === 'linux') {
-    const tool = resolveLinuxClipboard('read')
-    if (!tool) return ''
-    return await tryRun(tool.file, tool.args, 4000, UTF8_ENV())
+    return await readClipboardFrom(resolveLinuxClipboardCandidates('read'))
   }
   return ''
 }
 
 /** Writes UTF-8 text through pbcopy (macOS) or wl-copy/xclip/xsel (Linux) stdin with a bounded timeout. */
 export function posixClipboardWrite(text: string): Promise<void> {
-  let cmd: { file: string; args: string[] } | undefined
+  let candidates: { file: string; args: string[] }[] = []
   if (process.platform === 'darwin') {
-    cmd = { file: '/usr/bin/pbcopy', args: [] }
+    candidates = [{ file: '/usr/bin/pbcopy', args: [] }]
   } else if (process.platform === 'linux') {
-    cmd = resolveLinuxClipboard('write')
-    if (!cmd) {
+    candidates = resolveLinuxClipboardCandidates('write')
+    if (candidates.length === 0) {
       return Promise.reject(
         new Error(
           'Linux clipboard write requires wl-copy (Wayland) or xclip/xsel (X11). Install wl-clipboard or xclip.',
@@ -1014,33 +1038,40 @@ export function posixClipboardWrite(text: string): Promise<void> {
       new Error('Clipboard write is supported on Windows, macOS, and Linux only'),
     )
   }
-  return new Promise((resolve, reject) => {
-    let settled = false
-    const child = spawn(cmd.file, cmd.args, {
-      stdio: ['pipe', 'ignore', 'ignore'],
-      env: UTF8_ENV(),
+  const attempt = (cmd: { file: string; args: string[] }): Promise<void> =>
+    new Promise((resolve, reject) => {
+      let settled = false
+      const child = spawn(cmd.file, cmd.args, {
+        stdio: ['pipe', 'ignore', 'ignore'],
+        env: UTF8_ENV(),
+      })
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try {
+          child.kill('SIGKILL')
+        } catch {}
+        reject(new Error(`${basename(cmd.file)} timed out`))
+      }, 4000)
+      const done = (err?: Error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (err) reject(err)
+        else resolve()
+      }
+      child.on('error', done)
+      child.on('close', (code) =>
+        code === 0 ? done() : done(new Error(`${basename(cmd.file)} exited ${code}`)),
+      )
+      child.stdin.end(text, 'utf8')
     })
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      try {
-        child.kill('SIGKILL')
-      } catch {}
-      reject(new Error(`${basename(cmd.file)} timed out`))
-    }, 4000)
-    const done = (err?: Error) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      if (err) reject(err)
-      else resolve()
-    }
-    child.on('error', done)
-    child.on('close', (code) =>
-      code === 0 ? done() : done(new Error(`${basename(cmd.file)} exited ${code}`)),
-    )
-    child.stdin.end(text, 'utf8')
-  })
+
+  let chain = Promise.reject<void>(new Error('clipboard backend unavailable'))
+  for (const cmd of candidates) {
+    chain = chain.catch(() => attempt(cmd))
+  }
+  return chain
 }
 
 /** Opens a URL or file with its default app (`open` on macOS, `xdg-open` on Linux). */

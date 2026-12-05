@@ -12,7 +12,7 @@ export function resolveRgPath(configRgPath?: string): string {
   const p = configRgPath ?? defaultRgPath()
   if (!existsSync(p)) {
     throw new HarnessError(`Ripgrep binary not found at ${p}`, 'RG_UNAVAILABLE', {
-      hint: 'Install ripgrep (Windows: LOCALAPPDATA\\mcph\\bin\\rg.exe; macOS: brew install ripgrep) or set rgPath in mcph.config.json',
+      hint: 'Install ripgrep (Windows: LOCALAPPDATA\\mcph\\bin\\rg.exe; macOS: brew install ripgrep; Linux: apt install ripgrep, dnf install ripgrep, or pacman -S ripgrep) or set rgPath in mcph.config.json',
     })
   }
   return p
