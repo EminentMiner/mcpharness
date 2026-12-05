@@ -2,14 +2,10 @@
  * MCP Tool for desktop mouse, keyboard, and UIA input actions.
  */
 
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import type { DesktopInputParams, DesktopSidecar } from '../desktop/sidecar.ts'
 import { HarnessError } from '../errors.ts'
 import type { ToolDefinition } from '../types.ts'
-import { posixClipboardRead, posixClipboardWrite } from './host-posix.ts'
-
-const execFileAsync = promisify(execFile)
+import { readClipboard, writeClipboard } from './clipboard.ts'
 
 export interface DesktopGuardOptions {
   /**
@@ -65,7 +61,8 @@ export function createDesktopTool(
     }
     const wins = await sidecar.windows()
     const hit = wins.find(
-      (w) => isOwnerSurfaceTitle(w.title) && (w.foreground || w.hwnd === expectedHwnd),
+      (w) =>
+        (isOwnerSurfaceTitle(w.title) || w.protected) && (w.foreground || w.hwnd === expectedHwnd),
     )
     if (hit) {
       throw new HarnessError(
@@ -203,27 +200,8 @@ export function createDesktopTool(
         )
       }
 
-      if (action === 'clipboard_get' && process.platform !== 'win32') {
-        const clip = (await posixClipboardRead()).slice(0, 65_536)
-        return {
-          content: [{ type: 'text', text: clip || '(clipboard empty)' }],
-          structuredContent: { text: clip },
-        }
-      }
-
       if (action === 'clipboard_get') {
-        const { stdout } = await execFileAsync(
-          'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-          [
-            '-NoLogo',
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw',
-          ],
-          { windowsHide: true, timeout: 5000, maxBuffer: 128 * 1024 },
-        )
-        const clip = stdout.slice(0, 65_536)
+        const clip = await readClipboard()
         return {
           content: [{ type: 'text', text: clip || '(clipboard empty)' }],
           structuredContent: { text: clip },
@@ -232,39 +210,7 @@ export function createDesktopTool(
 
       if (action === 'clipboard_set') {
         const clipText = typeof args.text === 'string' ? args.text : ''
-        if (clipText.length > 65_536) {
-          throw new HarnessError('Clipboard text exceeds 64 KiB cap', 'INVALID_ARGS', {
-            hint: 'Truncate clipboard text to <= 65536 characters.',
-          })
-        }
-        if (process.platform !== 'win32') {
-          await posixClipboardWrite(clipText)
-        } else if (clipText === '') {
-          await execFileAsync(
-            'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-            [
-              '-NoLogo',
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear()',
-            ],
-            { windowsHide: true, timeout: 5000 },
-          )
-        } else {
-          const b64 = Buffer.from(clipText, 'utf8').toString('base64')
-          await execFileAsync(
-            'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-            [
-              '-NoLogo',
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              `$t=[System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')); Set-Clipboard -Value $t`,
-            ],
-            { windowsHide: true, timeout: 5000 },
-          )
-        }
+        await writeClipboard(clipText)
         return {
           content: [{ type: 'text', text: `Copied ${clipText.length} chars to clipboard.` }],
           structuredContent: { copiedChars: clipText.length },
@@ -296,12 +242,10 @@ export function createDesktopTool(
             },
           )
         }
-        if (action === 'uia_set_value' && (!value || value.trim() === '')) {
-          throw new HarnessError(
-            "Action 'uia_set_value' requires non-empty 'value'",
-            'INVALID_ARGS',
-            { hint: 'Provide the string value to assign to the target UIA control.' },
-          )
+        if (action === 'uia_set_value' && value === undefined) {
+          throw new HarnessError("Action 'uia_set_value' requires string 'value'", 'INVALID_ARGS', {
+            hint: 'Provide the string value to assign to the target UIA control.',
+          })
         }
 
         const uiaActionName =

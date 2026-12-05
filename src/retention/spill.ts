@@ -3,6 +3,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, readdirSync, rmdirSync, statSync, unlinkSync } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 import { mkdir, open } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -95,4 +96,43 @@ export async function saveSessionSpill(
     suggestedName,
     content,
   })
+}
+
+/** Delete spill files older than `maxAgeMs` and prune empty session-* subdirs. */
+export function cleanOldSpills(dataDir: string, maxAgeMs = 24 * 60 * 60 * 1000): number {
+  const root = spillRoot(dataDir)
+  if (!existsSync(root)) return 0
+  const cutoff = Date.now() - maxAgeMs
+  let removed = 0
+  try {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const full = join(root, entry.name)
+      if (entry.isDirectory()) {
+        try {
+          const children = readdirSync(full, { withFileTypes: true })
+          for (const child of children) {
+            if (!child.isFile()) continue
+            const cPath = join(full, child.name)
+            try {
+              if (statSync(cPath).mtimeMs < cutoff) {
+                unlinkSync(cPath)
+                removed++
+              }
+            } catch {}
+          }
+          if (readdirSync(full).length === 0) {
+            rmdirSync(full)
+          }
+        } catch {}
+      } else if (entry.isFile()) {
+        try {
+          if (statSync(full).mtimeMs < cutoff) {
+            unlinkSync(full)
+            removed++
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  return removed
 }

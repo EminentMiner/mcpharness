@@ -10,6 +10,7 @@ import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../typ
 import { createCodePatchTool } from './code_patch.ts'
 import { createCodeQueryTool } from './code_query.ts'
 import { createExecTool } from './exec.ts'
+import { recordActivity, summarizeActivity, touchHandoff } from './handoff.ts'
 import { cleanGeminiToolSchema } from './schema-clean.ts'
 import { validateArgs } from './validate.ts'
 
@@ -27,9 +28,11 @@ export interface ToolRegistryOptions {
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>()
   private readonly gate: PolicyGate
+  private readonly db: HarnessDb
 
   constructor(options: ToolRegistryOptions) {
     this.gate = options.gate
+    this.db = options.db
 
     const queryTool = createCodeQueryTool({
       roots: options.config.roots,
@@ -108,6 +111,38 @@ export class ToolRegistry {
     }
 
     const validatedArgs = validateArgs(tool.inputSchema, rawArgs, tool.name)
-    return await this.gate.dispatchToolCall(tool, validatedArgs, ctx)
+    const result = await this.gate.dispatchToolCall(tool, validatedArgs, ctx)
+    this.recordWorkspaceActivity(name, validatedArgs, result, ctx)
+    return result
+  }
+
+  private recordWorkspaceActivity(
+    toolName: string,
+    args: Record<string, unknown>,
+    result: ToolResult,
+    ctx: ToolContext,
+  ): void {
+    if (result.isError) return
+    const cwd = ctx.workspace ?? ctx.cwd
+    if (!cwd || !ctx.familyId) return
+    const act = args.action
+    const mutating =
+      toolName === 'code_patch' ||
+      (toolName === 'exec' && (act === 'run' || act === 'checks')) ||
+      (toolName === 'artifact' && act === 'upload_url')
+    const goto = toolName === 'browser' && act === 'goto'
+    if (!mutating && !goto) return
+    try {
+      const entry = summarizeActivity(toolName, args, result, cwd)
+      if (mutating) {
+        touchHandoff(
+          this.db,
+          { cwd, familyId: ctx.familyId, clientId: ctx.clientId ?? 'local' },
+          entry,
+        )
+      } else if (entry) {
+        recordActivity(this.db, cwd, entry)
+      }
+    } catch {}
   }
 }

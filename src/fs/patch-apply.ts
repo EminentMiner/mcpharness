@@ -131,6 +131,10 @@ function computeClosestMatch(
 
 export function formatNoMatchFailure(filePath: string, failure: HunkApplyFailure): string {
   let msg = `Failed to apply patch to ${filePath}: hunk at line ${failure.hunkLineNumber} failed stage '${failure.stage}'`
+  if (failure.orderHint) {
+    msg +=
+      '\nHint: matching lines appear earlier in the file more than once; put hunks in file order.'
+  }
   if (failure.closestMatch) {
     msg += `\nClosest match in file (score ${failure.closestMatch.score}, lines ${failure.closestMatch.startLine}-${failure.closestMatch.endLine}):\n${failure.closestMatch.snippet}`
   }
@@ -201,12 +205,31 @@ export function applyHunks(before: string, hunks: readonly PatchHunk[]): ApplyHu
       if (newLines.at(-1) === '') newLines = newLines.slice(0, -1)
       res = seekSequence(original, pattern, lineIndex, hunk.isEndOfFile)
     }
+    let orderHint = false
+    if (res === undefined && lineIndex > 0 && !hunk.isEndOfFile) {
+      const earlier = seekSequence(original, pattern, 0, false)
+      if (earlier !== undefined) {
+        const second = seekSequence(original, pattern, earlier.index + 1, false)
+        const eStart = earlier.index
+        const eEnd = eStart + pattern.length
+        const overlapsPrev = replacements.some((prev) => {
+          const prevEnd = prev.start + Math.max(1, prev.oldLength)
+          return !(eEnd <= prev.start || eStart >= prevEnd)
+        })
+        if (second === undefined && !overlapsPrev) {
+          res = earlier
+        } else if (second !== undefined) {
+          orderHint = true
+        }
+      }
+    }
     if (res === undefined) {
       const failure: HunkApplyFailure = {
         hunkLineNumber: hunk.lineNumber,
         stage: 'oldLines',
         searchStart: lineIndex,
         pattern: [...hunk.oldLines],
+        ...(orderHint ? { orderHint: true } : {}),
         ...(original.length <= 20_000
           ? { closestMatch: computeClosestMatch(original, hunk.oldLines) }
           : {}),
@@ -240,7 +263,7 @@ export function applyHunks(before: string, hunks: readonly PatchHunk[]): ApplyHu
       pass: res.pass,
       startLine: matchedStart + 1,
     })
-    lineIndex = matchedEnd
+    lineIndex = Math.max(lineIndex, matchedEnd)
   }
 
   replacements.sort((left, right) => left.start - right.start)

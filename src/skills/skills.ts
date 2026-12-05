@@ -5,6 +5,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { foldPath } from '../platform.ts'
 
 export interface SkillEntry {
   readonly name: string
@@ -377,8 +378,8 @@ export function loadWorkspaceInstructions(
     }
     for (let i = chain.length - 1; i >= 0; i--) {
       const d = chain[i]
-      if (d && !seenDirs.has(d.toLowerCase())) {
-        seenDirs.add(d.toLowerCase())
+      if (d && !seenDirs.has(foldPath(d))) {
+        seenDirs.add(foldPath(d))
         dirsToCheck.push(d)
       }
     }
@@ -389,7 +390,7 @@ export function loadWorkspaceInstructions(
   for (const dir of dirsToCheck) {
     for (const filename of ['AGENTS.md', 'GEMINI.md']) {
       const candidate = join(dir, filename)
-      const key = candidate.toLowerCase()
+      const key = foldPath(candidate)
       if (seenFiles.has(key) || !existsSync(candidate)) continue
       seenFiles.add(key)
       try {
@@ -408,7 +409,7 @@ export function loadWorkspaceInstructions(
           .sort()
         for (const rf of ruleFiles) {
           const rulePath = join(rulesDir, rf)
-          const rKey = rulePath.toLowerCase()
+          const rKey = foldPath(rulePath)
           if (seenFiles.has(rKey)) continue
           seenFiles.add(rKey)
           const text = readFileSync(rulePath, 'utf8').trim()

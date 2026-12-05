@@ -12,7 +12,7 @@ import { ensureNativeBinary } from '../../native/build.ts'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import { applyHunks, formatNoMatchFailure } from '../fs/patch-apply.ts'
-import { PatchParseError, parsePatch } from '../fs/patch-parse.ts'
+import { PatchParseError } from '../fs/patch-parse.ts'
 import type { AppliedHunkInfo, PatchOperation } from '../fs/patch-types.ts'
 import { assertSafePathLexical, resolveInRoots, targetKey } from '../fs/paths.ts'
 import {
@@ -25,6 +25,7 @@ import {
 } from '../fs/textio.ts'
 import { computeFileVersion, computeFileVersionFromBytes } from '../fs/version.ts'
 import { IS_WIN, isPathInside } from '../platform.ts'
+import { parsePatchCached } from '../policy/targets.ts'
 import { TextRetainer } from '../retention/retain.ts'
 import { MASK_TAG } from '../retention/secrets.ts'
 import type { ToolContext, ToolDefinition, ToolResult } from '../types.ts'
@@ -94,6 +95,9 @@ export function createSqlitePatchJournalStore(db: HarnessDb): PatchJournalStore 
   const updateJournal = db.prepare(
     'UPDATE patch_journal SET status = ?, updated_at = ? WHERE patch_id = ?',
   )
+  const clearCommittedPreContent = db.prepare(
+    'UPDATE patch_files SET pre_content = NULL WHERE patch_id = ?',
+  )
   const updateConflict = db.prepare('UPDATE patch_files SET conflict_reason = ? WHERE patch_id = ?')
 
   return {
@@ -119,6 +123,7 @@ export function createSqlitePatchJournalStore(db: HarnessDb): PatchJournalStore 
     markCommitted: (patchId: string): void => {
       db.tx(() => {
         updateJournal.run('committed', Date.now(), patchId)
+        clearCommittedPreContent.run(patchId)
       }, 'FULL')
     },
     markRolledBack: (patchId: string, errorMessage: string): void => {
@@ -549,7 +554,7 @@ export function createCodePatchTool(deps: CodePatchDeps): ToolDefinition {
 
       let ops: readonly PatchOperation[]
       try {
-        const fromPatch = patchStr ? parsePatch(patchStr) : []
+        const fromPatch = patchStr ? parsePatchCached(patchStr) : []
         ops = [
           ...fromPatch,
           ...fileEntries.map(

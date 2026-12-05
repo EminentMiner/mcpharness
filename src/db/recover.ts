@@ -9,9 +9,6 @@ import type { HarnessDb } from './db.ts'
 
 export interface RecoveryReport {
   readonly interruptedCalls: number
-  readonly interruptedStreams: number
-  readonly lostJobs: number
-  readonly killedPids: readonly number[]
   readonly rolledBackPatches: readonly string[]
   readonly conflictPatches: readonly string[]
   readonly expiredApprovals: number
@@ -50,28 +47,21 @@ interface PatchRecord {
 export async function recoverOnStartup(
   db: HarnessDb,
   options?: {
-    readonly killPid?: (pid: number) => void
     readonly nowMs?: number
   },
 ): Promise<RecoveryReport> {
   const now = options?.nowMs ?? Date.now()
 
   let interruptedCalls = 0
-  let interruptedStreams = 0
-  let lostJobs = 0
-  const killedPids: number[] = []
   const rolledBackPatches: string[] = []
   const conflictPatches: string[] = []
   let expiredApprovals = 0
   let expiredAuthTx = 0
 
   const committingPatchesData = db.tx(() => {
-    const runningCallsStmt = db.prepare(
-      "SELECT call_id, stream_id FROM calls WHERE outcome = 'running'",
-    )
+    const runningCallsStmt = db.prepare("SELECT call_id FROM calls WHERE outcome = 'running'")
     const runningCalls = runningCallsStmt.all() as unknown as readonly {
       readonly call_id: string
-      readonly stream_id: string | null
     }[]
 
     const updateCallStmt = db.prepare(
@@ -80,54 +70,6 @@ export async function recoverOnStartup(
     for (const call of runningCalls) {
       updateCallStmt.run(now, call.call_id)
       interruptedCalls++
-    }
-
-    const openStreamsStmt = db.prepare(
-      "SELECT stream_id, session_id, call_id, next_seq FROM mcp_streams WHERE status = 'open'",
-    )
-    const openStreams = openStreamsStmt.all() as unknown as readonly {
-      readonly stream_id: string
-      readonly session_id: string
-      readonly call_id: string | null
-      readonly next_seq: number
-    }[]
-
-    const insertEventStmt = db.prepare(
-      'INSERT INTO sse_events (stream_id, seq, event_type, data_json, created_at) VALUES (?, ?, ?, ?, ?)',
-    )
-    const updateStreamStmt = db.prepare(
-      "UPDATE mcp_streams SET status = 'interrupted', next_seq = ?, closed_at = ? WHERE stream_id = ?",
-    )
-
-    for (const stream of openStreams) {
-      const errorJson = JSON.stringify({
-        jsonrpc: '2.0',
-        id: stream.call_id ?? null,
-        error: {
-          code: -32000,
-          message: 'Call interrupted by harness restart',
-          data: { code: 'CALL_INTERRUPTED' },
-        },
-      })
-      insertEventStmt.run(stream.stream_id, stream.next_seq, 'message', errorJson, now)
-      updateStreamStmt.run(stream.next_seq + 1, now, stream.stream_id)
-      interruptedStreams++
-    }
-
-    const runningJobsStmt = db.prepare(
-      "SELECT job_id, wrapper_pid FROM jobs WHERE status = 'running'",
-    )
-    const runningJobs = runningJobsStmt.all() as unknown as readonly {
-      readonly job_id: string
-      readonly wrapper_pid: number | null
-    }[]
-
-    const updateJobStmt = db.prepare(
-      "UPDATE jobs SET status = 'lost', ended_at = ? WHERE job_id = ?",
-    )
-    for (const job of runningJobs) {
-      updateJobStmt.run(now, job.job_id)
-      lostJobs++
     }
 
     const committingPatchesStmt = db.prepare(
@@ -298,9 +240,6 @@ export async function recoverOnStartup(
 
   const report: RecoveryReport = {
     interruptedCalls,
-    interruptedStreams,
-    lostJobs,
-    killedPids,
     rolledBackPatches,
     conflictPatches,
     expiredApprovals,

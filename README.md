@@ -1,8 +1,8 @@
 # mcpharness
 
-**Use Gemini Web as a coding agent for your Windows PC or Mac.**
+**Use Gemini Web as a coding agent for your Windows PC, Mac, or Linux machine.**
 
-mcpharness runs on Windows and macOS. Mac setup notes are in the [installation guide](docs/INSTALLATION.md#on-a-mac).
+mcpharness runs on Windows, macOS, and Linux. Platform notes are in the installation guide ([macOS](docs/INSTALLATION.md#on-a-mac) · [Linux](docs/INSTALLATION.md#on-linux)).
 
 When Antigravity hits its limit, keep working in Gemini Web with the Gemini app usage you have available. mcpharness connects Gemini Tasks to your project files, terminal, browser, and desktop. Gemini can do research and heavy work in its own workspace, then use your PC for the parts that need Windows or your local files.
 

@@ -55,9 +55,14 @@ export function resolveChromeExecutable(explicitPath?: string): string {
   } else {
     candidates.push(
       '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
       '/usr/bin/chromium',
       '/usr/bin/chromium-browser',
+      '/usr/bin/brave-browser',
       '/usr/bin/microsoft-edge',
+      '/usr/bin/microsoft-edge-stable',
+      '/snap/bin/chromium',
+      '/usr/local/bin/chromium',
     )
   }
 
@@ -99,8 +104,28 @@ export class CdpClient {
   private constructor(child: ChildProcess) {
     this.child = child
 
+    const failAll = (err: Error) => {
+      this.isClosed = true
+      for (const p of this.pending.values()) {
+        p.reject(err)
+      }
+      this.pending.clear()
+    }
+
+    const onPipeError = (err: Error) => {
+      const stderrTail = this.stderrChunks.join('').trim().slice(-400)
+      failAll(
+        new HarnessError(
+          `Chrome CDP pipe error: ${err.message}${stderrTail ? ` (${stderrTail})` : ''}`,
+          'BROWSER_NOT_RUNNING',
+          { cause: err },
+        ),
+      )
+    }
+
     const stderr = child.stderr
     if (stderr) {
+      stderr.on('error', () => {})
       stderr.on('data', (chunk: Buffer) => {
         const text = chunk.toString('utf8')
         this.stderrChunks.push(text)
@@ -110,8 +135,12 @@ export class CdpClient {
       })
     }
 
+    const writePipe = child.stdio[3] as NodeJS.WritableStream | undefined
+    writePipe?.on('error', onPipeError)
+
     const stdout = child.stdio[4] as NodeJS.ReadableStream | undefined
     if (stdout) {
+      stdout.on('error', onPipeError)
       stdout.on('data', (chunk: Buffer) => {
         this.readBuffer = Buffer.concat([this.readBuffer, chunk])
         while (true) {
@@ -124,13 +153,15 @@ export class CdpClient {
       })
     }
 
+    child.on('error', onPipeError)
     child.on('exit', (code) => {
-      this.isClosed = true
-      const err = new HarnessError(`Chrome process exited with code ${code}`, 'BROWSER_NOT_RUNNING')
-      for (const p of this.pending.values()) {
-        p.reject(err)
-      }
-      this.pending.clear()
+      const stderrTail = this.stderrChunks.join('').trim().slice(-400)
+      failAll(
+        new HarnessError(
+          `Chrome process exited with code ${code}${stderrTail ? `: ${stderrTail}` : ''}`,
+          'BROWSER_NOT_RUNNING',
+        ),
+      )
     })
   }
 

@@ -14,7 +14,7 @@ node --version
 Test-Path "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 ```
 
-Install Chrome for browser automation, Git to use repository history or worktree staging, and ripgrep for text search and file globs. You can add these as you need them. [Download ripgrep](https://github.com/BurntSushi/ripgrep/releases)
+Install Chrome for browser automation, Git to use repository history, and ripgrep for text search and file globs. You can add these as you need them. [Download ripgrep](https://github.com/BurntSushi/ripgrep/releases)
 
 ### On a Mac
 
@@ -34,7 +34,7 @@ macOS differences:
 - Runtime data lives in `~/.mcpharness`. `"roots": ["*"]` gives access to `/`.
 - Approval requests and the connection prompt appear as macOS notifications and dialogs. `elevated` commands ask for your administrator password.
 - `event_logs` reads the macOS unified log. Process and port listings cover your user's processes.
-- For `look` and `desktop`, allow the app that starts mcpharness (Terminal, iTerm, or your editor) under **System Settings → Privacy & Security**. It needs **Screen Recording** for screenshots and **Accessibility** for input and UI elements. Restart mcpharness after granting them. Without these permissions, the tools report what is missing; they never return a blank screenshot.
+- For `look`, allow the app that starts mcpharness (Terminal, iTerm, or your editor) under **System Settings → Privacy & Security**. It needs **Screen Recording** for screenshots and window listing. Interactive `desktop` input and UI control are Windows-only. Restart mcpharness after granting Screen Recording. Without this permission, `look` reports what is missing; it never returns a blank screenshot.
 - Commands stop when their job is killed or mcpharness exits. macOS has no per-job memory limit, so a job's memory is not capped.
 
 To start mcpharness at login, create a LaunchAgent from the installation folder:
@@ -54,7 +54,18 @@ EOF
 launchctl load ~/Library/LaunchAgents/com.mcpharness.plist
 ```
 
-Stop it with `launchctl unload ~/Library/LaunchAgents/com.mcpharness.plist`. A LaunchAgent has its own privacy permissions, so grant Screen Recording and Accessibility to `node` itself if you use the desktop tools this way.
+Stop it with `launchctl unload ~/Library/LaunchAgents/com.mcpharness.plist`. A LaunchAgent has its own privacy permissions, so grant Screen Recording to `node` itself if you use `look` this way.
+
+### On Linux
+
+mcpharness also runs on Linux. It needs Node.js 26.7.0 or later and no compiler: the Linux helpers run on the same Node.js as the server. Install `ripgrep` if you want fast code search and file globs.
+
+Linux notes:
+
+- Runtime data lives in `~/.mcpharness`. `"roots": ["*"]` gives access to `/`.
+- `look` is capture-only on Linux (screenshots via `grim`, `scrot`, or `gnome-screenshot`; X11 window listing via `wmctrl` or `xdotool`). Interactive `desktop` input is Windows-only.
+- Approval dialogs and notifications use `zenity` or `kdialog` and `notify-send` when available; clipboard access uses `wl-copy`/`wl-paste` (Wayland) or `xclip`/`xsel` (X11).
+- Run `npm start` (or use `systemd` to restart automatically on exit; `npm run start:supervised` uses `launcher.exe` on Windows).
 
 ## Choose a workspace
 
@@ -177,6 +188,7 @@ Set `fullComputerAccess` to `true` and replace the workspace roots with `["*"]`.
 | `skillDirs` | Point to extra directories with reusable `SKILL.md` instructions. |
 | `enableCodeMode` | Enabled by default. Set to `false` to disable scripted groups of tool calls. |
 | `publicPort`, `adminPort` | Select different ports if the defaults are busy. Use the new ports in the URLs and commands above. |
+| `approvalTimeoutMs` | Approval wait timeout in milliseconds (default `60000`). Unattended approval-required calls fail fast when no owner dashboard or desktop prompt is active. |
 | `dataDir` | Move runtime data such as the local database, logs, and compiled helpers. The default is `%LOCALAPPDATA%\mcpharness`. |
 
 To use a separate configuration file, pass the same file to both commands.

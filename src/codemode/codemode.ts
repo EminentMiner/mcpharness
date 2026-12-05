@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { formatHarnessError, HarnessError } from '../errors.ts'
 import type { ToolContext, ToolResult } from '../types.ts'
-import { CODEMODE_EXCLUDED_TOOLS } from './decls.ts'
+import { CODEMODE_ALIAS_MAP, CODEMODE_EXCLUDED_TOOLS } from './decls.ts'
 import { SandboxRunner, type SandboxRunResult } from './sandbox-runner.ts'
 import { transpileCodeModeScript } from './transpile.ts'
 
@@ -166,123 +166,9 @@ export class CodeModeManager {
         throw new RpcFailure(`Tool not callable from code mode: ${tool}`, 'INVALID_ARGS')
       }
 
-      let targetTool = tool
-      let mappedArgs = args
-
-      if (tool === 'read_file') {
-        targetTool = 'code_query'
-        const path = args.path
-        const startLine = args.start_line
-        const endLine = args.end_line
-        mappedArgs = {
-          ops: [
-            {
-              op: 'read',
-              path,
-              ...(startLine !== undefined ? { start_line: startLine } : {}),
-              ...(endLine !== undefined ? { end_line: endLine } : {}),
-            },
-          ],
-        }
-      } else if (tool === 'search') {
-        targetTool = 'code_query'
-        const pattern = args.pattern
-        const path = args.path
-        const glob = args.glob
-        mappedArgs = {
-          ops: [
-            {
-              op: 'search',
-              pattern,
-              ...(path !== undefined ? { path } : {}),
-              ...(glob !== undefined ? { glob } : {}),
-            },
-          ],
-        }
-      } else if (tool === 'outline') {
-        targetTool = 'code_query'
-        const path = args.path
-        mappedArgs = {
-          ops: [
-            {
-              op: 'outline',
-              path,
-            },
-          ],
-        }
-      } else if (tool === 'write_file') {
-        targetTool = 'code_patch'
-        const path = args.path
-        const content = args.content
-        if (typeof path !== 'string' || typeof content !== 'string') {
-          throw new HarnessError('write_file requires string path and content', 'INVALID_ARGS')
-        }
-        const normalized = content.replace(/\r\n/g, '\n')
-        const rawLines = normalized.endsWith('\n')
-          ? normalized.slice(0, -1).split('\n')
-          : normalized.split('\n')
-        const addedBody = rawLines.map((l) => `+${l}`).join('\n')
-        const patch = `*** Begin Patch\n*** Add File: ${path}\n${addedBody}\n*** End Patch\n`
-        mappedArgs = { patch }
-      } else if (tool === 'edit_file') {
-        targetTool = 'code_patch'
-        const patch = args.patch
-        mappedArgs = { patch }
-      } else if (tool === 'run_command') {
-        targetTool = 'exec'
-        const command = args.command
-        const cwd = args.cwd
-        const shell = args.shell
-        const timeoutMsArg = args.timeout_ms
-        const waitMsArg = args.wait_ms
-        const daemonArg = args.daemon
-        const keepStdin = args.keep_stdin
-        const stdin = args.stdin
-        const env = args.env
-        const elevated = args.elevated
-        mappedArgs = {
-          action: 'run',
-          command,
-          ...(cwd !== undefined ? { cwd } : {}),
-          ...(shell !== undefined ? { shell } : {}),
-          ...(daemonArg === true ? { daemon: true } : {}),
-          ...(keepStdin !== undefined ? { keep_stdin: keepStdin } : {}),
-          ...(stdin !== undefined ? { stdin } : {}),
-          ...(env !== undefined ? { env } : {}),
-          ...(elevated !== undefined ? { elevated } : {}),
-          ...(waitMsArg !== undefined
-            ? { wait_s: Math.max(0, Math.min(600, Number(waitMsArg) / 1000)) }
-            : {}),
-          ...(timeoutMsArg !== undefined && daemonArg !== true
-            ? {
-                timeout_s: Math.max(1, Math.min(3600, Math.ceil(Number(timeoutMsArg) / 1000))),
-              }
-            : {}),
-        }
-      } else if (tool === 'run_checks') {
-        targetTool = 'exec'
-        const timeoutS =
-          args.timeout_s !== undefined
-            ? Number(args.timeout_s)
-            : args.timeout_ms !== undefined
-              ? Math.ceil(Number(args.timeout_ms) / 1000)
-              : undefined
-        const waitS =
-          args.wait_s !== undefined
-            ? Number(args.wait_s)
-            : args.wait_ms !== undefined
-              ? Number(args.wait_ms) / 1000
-              : undefined
-        mappedArgs = {
-          action: 'checks',
-          commands: args.commands,
-          ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
-          ...(args.shell !== undefined ? { shell: args.shell } : {}),
-          ...(args.compact !== undefined ? { compact: args.compact } : {}),
-          ...(timeoutS !== undefined ? { timeout_s: timeoutS } : {}),
-          ...(waitS !== undefined ? { wait_s: waitS } : {}),
-        }
-      }
+      const alias = CODEMODE_ALIAS_MAP.get(tool)
+      const targetTool = alias ? alias.target : tool
+      const mappedArgs = alias ? alias.mapArgs(args) : args
 
       let res: ToolResult
       try {

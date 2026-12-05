@@ -885,7 +885,11 @@ export function inspectBinaryHeader(filePath: string, size: number): Record<stri
               const dataStart = wbLocalOff + 30 + lhHead.readUInt16LE(26) + lhHead.readUInt16LE(28)
               if (dataStart + wbCompSize <= size) {
                 const dataBuf = readChunkAt(filePath, dataStart, wbCompSize)
-                const xmlStr = (wbMethod === 8 ? inflateRawSync(dataBuf) : dataBuf).toString('utf8')
+                const xmlStr = (
+                  wbMethod === 8
+                    ? inflateRawSync(dataBuf, { maxOutputLength: 4 * 1024 * 1024 })
+                    : dataBuf
+                ).toString('utf8')
                 const sheetRegex = /<sheet\b[^>]*\bname="([^"]+)"/g
                 let match = sheetRegex.exec(xmlStr)
                 while (match !== null) {

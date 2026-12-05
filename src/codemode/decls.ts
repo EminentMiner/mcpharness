@@ -3,6 +3,8 @@
  * registry's real input schemas, so they cannot drift from the tools themselves.
  */
 
+import { HarnessError } from '../errors.ts'
+
 type Schema = Record<string, unknown>
 
 export interface DeclTool {
@@ -10,25 +12,129 @@ export interface DeclTool {
   readonly inputSchema: Record<string, unknown>
 }
 
+export interface CodeModeAlias {
+  readonly name: string
+  readonly target: string
+  readonly decl: string
+  readonly mapArgs: (args: Record<string, unknown>) => Record<string, unknown>
+}
+
 /** Tools that code mode must not expose to scripts (recursion). */
 export const CODEMODE_EXCLUDED_TOOLS: ReadonlySet<string> = new Set(['execute_code'])
 
-/** Thin script-friendly wrappers; mapped onto real tools in CodeModeManager. Declared only when the target exists. */
-const ALIAS_DECLS: ReadonlyArray<readonly [target: string, decl: string]> = [
-  ['code_query', 'read_file(a:{path:string;start_line?:number;end_line?:number}):R'],
-  ['code_query', 'search(a:{pattern:string;path?:string;glob?:string}):R'],
-  ['code_query', 'outline(a:{path:string}):R'],
-  ['code_patch', 'write_file(a:{path:string;content:string}):R'],
-  ['code_patch', 'edit_file(a:{patch?:string;files?:{path:string;content:string}[]}):R'],
-  [
-    'exec',
-    'run_command(a:{command:string;cwd?:string;shell?:string;wait_ms?:number;timeout_ms?:number;daemon?:boolean;stdin?:string;env?:string}):R',
-  ],
-  [
-    'exec',
-    'run_checks(a:{commands:string[];cwd?:string;shell?:string;compact?:boolean;timeout_s?:number}):R',
-  ],
+/** Single source of truth for code-mode aliases: drives both TypeScript declarations and RPC dispatch. */
+export const CODEMODE_ALIASES: readonly CodeModeAlias[] = [
+  {
+    name: 'read_file',
+    target: 'code_query',
+    decl: 'read_file(a:{path:string;start_line?:number;end_line?:number}):R',
+    mapArgs: (a) => ({
+      ops: [
+        {
+          op: 'read',
+          path: a.path,
+          ...(a.start_line !== undefined ? { start_line: a.start_line } : {}),
+          ...(a.end_line !== undefined ? { end_line: a.end_line } : {}),
+        },
+      ],
+    }),
+  },
+  {
+    name: 'search',
+    target: 'code_query',
+    decl: 'search(a:{pattern:string;path?:string;glob?:string}):R',
+    mapArgs: (a) => ({
+      ops: [
+        {
+          op: 'search',
+          pattern: a.pattern,
+          ...(a.path !== undefined ? { path: a.path } : {}),
+          ...(a.glob !== undefined ? { glob: a.glob } : {}),
+        },
+      ],
+    }),
+  },
+  {
+    name: 'outline',
+    target: 'code_query',
+    decl: 'outline(a:{path:string}):R',
+    mapArgs: (a) => ({ ops: [{ op: 'outline', path: a.path }] }),
+  },
+  {
+    name: 'write_file',
+    target: 'code_patch',
+    decl: 'write_file(a:{path:string;content:string}):R',
+    mapArgs: (a) => {
+      if (typeof a.path !== 'string' || typeof a.content !== 'string') {
+        throw new HarnessError('write_file requires string path and content', 'INVALID_ARGS')
+      }
+      return { files: [{ path: a.path, content: a.content }] }
+    },
+  },
+  {
+    name: 'edit_file',
+    target: 'code_patch',
+    decl: 'edit_file(a:{patch?:string;files?:{path:string;content:string}[]}):R',
+    mapArgs: (a) => ({
+      ...(a.patch !== undefined ? { patch: a.patch } : {}),
+      ...(a.files !== undefined ? { files: a.files } : {}),
+    }),
+  },
+  {
+    name: 'run_command',
+    target: 'exec',
+    decl: 'run_command(a:{command:string;cwd?:string;shell?:string;wait_ms?:number;timeout_ms?:number;daemon?:boolean;stdin?:string;env?:string}):R',
+    mapArgs: (a) => ({
+      action: 'run',
+      command: a.command,
+      ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+      ...(a.shell !== undefined ? { shell: a.shell } : {}),
+      ...(a.daemon === true ? { daemon: true } : {}),
+      ...(a.keep_stdin !== undefined ? { keep_stdin: a.keep_stdin } : {}),
+      ...(a.stdin !== undefined ? { stdin: a.stdin } : {}),
+      ...(a.env !== undefined ? { env: a.env } : {}),
+      ...(a.elevated !== undefined ? { elevated: a.elevated } : {}),
+      ...(a.wait_ms !== undefined
+        ? { wait_s: Math.max(0, Math.min(600, Number(a.wait_ms) / 1000)) }
+        : {}),
+      ...(a.timeout_ms !== undefined && a.daemon !== true
+        ? { timeout_s: Math.max(1, Math.min(3600, Math.ceil(Number(a.timeout_ms) / 1000))) }
+        : {}),
+    }),
+  },
+  {
+    name: 'run_checks',
+    target: 'exec',
+    decl: 'run_checks(a:{commands:string[];cwd?:string;shell?:string;compact?:boolean;timeout_s?:number}):R',
+    mapArgs: (a) => {
+      const timeoutS =
+        a.timeout_s !== undefined
+          ? Number(a.timeout_s)
+          : a.timeout_ms !== undefined
+            ? Math.ceil(Number(a.timeout_ms) / 1000)
+            : undefined
+      const waitS =
+        a.wait_s !== undefined
+          ? Number(a.wait_s)
+          : a.wait_ms !== undefined
+            ? Number(a.wait_ms) / 1000
+            : undefined
+      return {
+        action: 'checks',
+        commands: a.commands,
+        ...(a.cwd !== undefined ? { cwd: a.cwd } : {}),
+        ...(a.shell !== undefined ? { shell: a.shell } : {}),
+        ...(a.compact !== undefined ? { compact: a.compact } : {}),
+        ...(timeoutS !== undefined ? { timeout_s: timeoutS } : {}),
+        ...(waitS !== undefined ? { wait_s: waitS } : {}),
+      }
+    },
+  },
 ]
+
+export const CODEMODE_ALIAS_MAP: ReadonlyMap<string, CodeModeAlias> = new Map(
+  CODEMODE_ALIASES.map((a) => [a.name, a]),
+)
 
 const lit = (v: unknown): string =>
   typeof v === 'string' ? `'${v.replace(/'/g, "\\'")}'` : String(v)
@@ -85,8 +191,8 @@ export function buildToolDeclarations(tools: Iterable<DeclTool>, only?: readonly
       const arg = Object.keys(props).length === 0 ? '' : `a${anyRequired ? '' : '?'}:${ts(schema)}`
       return `${t.name}(${arg}):R`
     })
-  for (const [target, decl] of ALIAS_DECLS) {
-    if (names.has(target) && want(decl.slice(0, decl.indexOf('(')))) lines.push(decl)
+  for (const alias of CODEMODE_ALIASES) {
+    if (names.has(alias.target) && want(alias.name)) lines.push(alias.decl)
   }
   return `type R=Promise<{ok:boolean;text:string;data:any;error?:{code:string;message:string;hint?:string}}>\ndeclare const tools:{\n${lines.map((l) => `${l};`).join('\n')}\n}\ndeclare function sleep(ms:number):Promise<void>`
 }

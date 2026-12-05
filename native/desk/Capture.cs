@@ -38,6 +38,10 @@ namespace McpDesk
         public int RedactedCount { get; set; }
         public bool UiaTimedOut { get; set; }
         public List<object> Elements { get; set; }
+        public string WindowTitle { get; set; }
+        public string Hwnd { get; set; }
+        public int MonitorIndex { get; set; }
+        public double Scale { get; set; }
     }
 
     public static class Capture
@@ -153,20 +157,53 @@ namespace McpDesk
             string p = processName.ToLowerInvariant();
             if (p.EndsWith(".exe")) p = p.Substring(0, p.Length - 4);
 
-            if (p == "consent" || p == "credentialuibroker" || p == "keepass" || p == "keepassxc" || p == "1password")
+            if (p == "consent" || p == "credentialuibroker" || p == "keepass" || p == "keepassxc" || p == "1password" || p == "bitwarden")
             {
                 return true;
             }
 
             if (string.IsNullOrEmpty(title)) title = "";
+            string adminPort = Environment.GetEnvironmentVariable("MCPH_ADMIN_PORT");
+            if (string.IsNullOrEmpty(adminPort)) adminPort = "7802";
             if (Regex.IsMatch(title, "mcph.*Admin", RegexOptions.IgnoreCase) ||
-                title.Contains("127.0.0.1:7802") ||
-                title.Contains("localhost:7802"))
+                title.IndexOf("mcp harness admin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                title.IndexOf("mcph - approve connection", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                title.Contains("127.0.0.1:" + adminPort) ||
+                title.Contains("localhost:" + adminPort))
             {
                 return true;
             }
 
             return false;
+        }
+
+        public static bool IsProtectedHwnd(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            string procName = "";
+            if (pid != 0)
+            {
+                try
+                {
+                    procName = Process.GetProcessById((int)pid).ProcessName;
+                }
+                catch (Exception) { }
+            }
+            string title = "";
+            try
+            {
+                int tLen = GetWindowTextLength(hWnd);
+                if (tLen > 0)
+                {
+                    System.Text.StringBuilder sb = new System.Text.StringBuilder(tLen + 1);
+                    GetWindowText(hWnd, sb, sb.Capacity);
+                    title = sb.ToString();
+                }
+            }
+            catch (Exception) { }
+            return IsProtectedWindow(procName, title);
         }
 
         public static CaptureResult CaptureScreenOrWindow(Dictionary<string, object> p)
@@ -194,6 +231,9 @@ namespace McpDesk
             int rawHeight = 0;
             IntPtr targetHwnd = IntPtr.Zero;
             int redactedCount = 0;
+            string capturedWindowTitle = "";
+            string capturedHwnd = "";
+            int capturedMonitor = 0;
 
             if (mode == "window")
             {
@@ -214,6 +254,11 @@ namespace McpDesk
                         }
                     }
                     catch (Exception) { }
+
+                    if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd))
+                    {
+                        throw new DeskException("WINDOW_NOT_FOUND", "Target window not found or invalid: " + hwndStr);
+                    }
                 }
 
                 if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd))
@@ -261,6 +306,9 @@ namespace McpDesk
                 {
                     throw new DeskException("DESK_UNAVAILABLE", "Refused capture of protected window: " + procName);
                 }
+
+                capturedWindowTitle = winTitle;
+                capturedHwnd = "0x" + targetHwnd.ToInt64().ToString("X");
 
                 Dpi.RECT rect;
                 int hr = DwmGetWindowAttribute(targetHwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(Dpi.RECT)));
@@ -356,6 +404,7 @@ namespace McpDesk
                     originY = selMon.Y;
                     rawWidth = selMon.Width;
                     rawHeight = selMon.Height;
+                    capturedMonitor = selMon.Index;
                 }
 
                 if (rawWidth <= 0 || rawHeight <= 0)
@@ -400,10 +449,14 @@ namespace McpDesk
                                 }
                             }
 
-                            int rx = Math.Max(0, wi.X - originX);
-                            int ry = Math.Max(0, wi.Y - originY);
-                            int rw = Math.Min(rawWidth - rx, wi.Width);
-                            int rh = Math.Min(rawHeight - ry, wi.Height);
+                            int x1 = Math.Max(originX, wi.X);
+                            int y1 = Math.Max(originY, wi.Y);
+                            int x2 = Math.Min(originX + rawWidth, wi.X + wi.Width);
+                            int y2 = Math.Min(originY + rawHeight, wi.Y + wi.Height);
+                            int rx = x1 - originX;
+                            int ry = y1 - originY;
+                            int rw = x2 - x1;
+                            int rh = y2 - y1;
 
                             if (rw > 0 && rh > 0)
                             {
@@ -510,6 +563,10 @@ namespace McpDesk
             res.RedactedCount = redactedCount;
             res.UiaTimedOut = uiaTimedOut;
             res.Elements = uiaElements;
+            res.WindowTitle = capturedWindowTitle;
+            res.Hwnd = capturedHwnd;
+            res.MonitorIndex = capturedMonitor;
+            res.Scale = (rawWidth > 0) ? ((double)finalWidth / rawWidth) : 1.0;
             return res;
         }
 

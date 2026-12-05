@@ -62,6 +62,7 @@ export interface HunkApplyFailure {
   /** Original anchor or old lines, including any trailing empty line retried without its sentinel. */
   readonly pattern: readonly string[]
   readonly closestMatch?: ClosestMatchSnippet
+  readonly orderHint?: boolean
 }
 
 /** Complete new text or a match failure; failures contain no partially updated text. */

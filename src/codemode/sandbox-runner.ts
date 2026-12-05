@@ -175,65 +175,7 @@ rl.on('line', async (line) => {
  * Manages sandboxed child worker execution for CodeMode scripts.
  */
 export class SandboxRunner {
-  private idleWorker: ChildProcess | null = null
-  private disposed = false
-  private readonly warmPoolSize: number
-
-  constructor(options?: { readonly warmPoolSize?: number }) {
-    this.warmPoolSize = options?.warmPoolSize ?? 0
-    if (this.warmPoolSize > 0) {
-      this.warmUp()
-    }
-  }
-
-  warmUp(): void {
-    if (this.disposed || this.idleWorker) return
-    try {
-      const child = spawn(
-        process.execPath,
-        [
-          '--permission',
-          '--no-warnings',
-          '--max-old-space-size=128',
-          '--input-type=module',
-          '-e',
-          SANDBOX_WORKER_BOOTSTRAP,
-        ],
-        {
-          env: IS_WIN ? { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows' } : {},
-          cwd: tmpdir(),
-          windowsHide: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        },
-      )
-      child.unref()
-      child.stdin?.on('error', () => {})
-      ;(child.stdin as unknown as { unref?: () => void } | null)?.unref?.()
-      ;(child.stdout as unknown as { unref?: () => void } | null)?.unref?.()
-      ;(child.stderr as unknown as { unref?: () => void } | null)?.unref?.()
-      child.on('error', () => {
-        if (this.idleWorker === child) {
-          this.idleWorker = null
-        }
-      })
-      child.on('exit', () => {
-        if (this.idleWorker === child) {
-          this.idleWorker = null
-        }
-      })
-      this.idleWorker = child
-    } catch {}
-  }
-
-  dispose(): void {
-    this.disposed = true
-    if (this.idleWorker) {
-      try {
-        this.idleWorker.kill()
-      } catch {}
-      this.idleWorker = null
-    }
-  }
+  dispose(): void {}
 
   async run(_compiledCode: string, options: SandboxRunOptions): Promise<SandboxRunResult> {
     const startTime = Date.now()
@@ -242,36 +184,23 @@ export class SandboxRunner {
       Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS),
     )
 
-    let child: ChildProcess
-    if (this.idleWorker) {
-      child = this.idleWorker
-      this.idleWorker = null
-      try {
-        child.ref()
-      } catch {}
-    } else {
-      child = spawn(
-        process.execPath,
-        [
-          '--permission',
-          '--no-warnings',
-          '--max-old-space-size=128',
-          '--input-type=module',
-          '-e',
-          SANDBOX_WORKER_BOOTSTRAP,
-        ],
-        {
-          env: IS_WIN ? { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows' } : {},
-          cwd: tmpdir(),
-          windowsHide: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        },
-      )
-    }
-
-    if (!this.disposed && this.warmPoolSize > 0) {
-      this.warmUp()
-    }
+    const child = spawn(
+      process.execPath,
+      [
+        '--permission',
+        '--no-warnings',
+        '--max-old-space-size=128',
+        '--input-type=module',
+        '-e',
+        SANDBOX_WORKER_BOOTSTRAP,
+      ],
+      {
+        env: IS_WIN ? { SystemRoot: process.env.SystemRoot ?? 'C:\\Windows' } : {},
+        cwd: tmpdir(),
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    )
 
     child.stdin?.on('error', () => {})
 

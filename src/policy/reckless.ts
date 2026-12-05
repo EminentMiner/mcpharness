@@ -98,7 +98,6 @@ export function buildProtectedPrefixes(extraDataDir?: string): readonly string[]
 
   if (localAppData) {
     prefixes.add(normalizePathCandidate(`${localAppData}/mcph`))
-    prefixes.add(normalizePathCandidate(`${localAppData}/mcpharness`))
     prefixes.add(normalizePathCandidate(`${localAppData}/tailscale`))
   }
   prefixes.add(normalizePathCandidate(`${programData}/tailscale`))
@@ -117,6 +116,8 @@ export function buildProtectedPrefixes(extraDataDir?: string): readonly string[]
     prefixes.add(normalizePathCandidate(`${home}/Library/Preferences/io.tailscale.ipn.macos.plist`))
     prefixes.add(normalizePathCandidate('/var/lib/tailscale'))
     prefixes.add(normalizePathCandidate('/var/run/tailscale'))
+    prefixes.add(normalizePathCandidate('/etc/tailscale'))
+    prefixes.add(normalizePathCandidate(`${home}/.config/tailscale`))
   }
   prefixes.add(INSTALL_PREFIX)
 
@@ -143,7 +144,7 @@ function matchesPrefixBoundary(candidate: string, protectedPrefix: string): bool
 }
 
 const UNEXPANDED_PROTECTED_RE =
-  /(?:(?:~|\$home|\$\{home\})[\\/]+\.mcph(?:arness)?(?=$|[\\/\s"'`;|&()[\]{},])|(?:~|\$home|\$\{home\})[\\/]+library[\\/]+(?:(?:group\s+)?containers[\\/]+(?:[a-z0-9]+\.)?io\.tailscale|preferences[\\/]+io\.tailscale)|(?:^|[\s"'`=:([,{])\/(?:library\/tailscale|library\/preferences\/io\.tailscale[^\s"'`;|&()[\]{},]*|var\/(?:lib|run)\/tailscale)(?=$|[\\/\s"'`;|&()[\]{},]))|(?:%localappdata%|\$env:localappdata|\$\{env:localappdata\}|%programdata%|\$env:programdata|\$\{env:programdata\}|[\\/]appdata[\\/]local)[\\/]+(?:mcph|tailscale)(?=$|[\\/\s"'`;|&()[\]{},])|(?:^|[\s"'`=:([,{])(?:[a-z]:[\\/]+|[\\/]+)programdata[\\/]+tailscale(?=$|[\\/\s"'`;|&()[\]{},])/i
+  /(?:(?:~|\$home|\$\{home\})[\\/]+(?:\.mcph(?:arness)?|\.config[\\/]+tailscale)(?=$|[\\/\s"'`;|&()[\]{},])|(?:~|\$home|\$\{home\})[\\/]+library[\\/]+(?:(?:group\s+)?containers[\\/]+(?:[a-z0-9]+\.)?io\.tailscale|preferences[\\/]+io\.tailscale)|(?:^|[\s"'`=:([,{])\/(?:library\/tailscale|library\/preferences\/io\.tailscale[^\s"'`;|&()[\]{},]*|(?:var\/(?:lib|run)|etc)\/tailscale)(?=$|[\\/\s"'`;|&()[\]{},]))|(?:%localappdata%|\$env:localappdata|\$\{env:localappdata\}|%programdata%|\$env:programdata|\$\{env:programdata\}|[\\/]appdata[\\/]local)[\\/]+(?:mcph|tailscale)(?=$|[\\/\s"'`;|&()[\]{},])|(?:^|[\s"'`=:([,{])(?:[a-z]:[\\/]+|[\\/]+)programdata[\\/]+tailscale(?=$|[\\/\s"'`;|&()[\]{},])/i
 
 /** Strip POSIX inline quote-splitting (`''`, `""`, `a'b'c`) and backslash char escapes for policy checks. */
 function deobfuscatePosixShell(input: string): string {
@@ -193,7 +194,7 @@ export function isSelfProtected(target: string, extraDataDir?: string, cwd?: str
   return false
 }
 
-function isSecretFile(filePath: string): boolean {
+export function isSecretFile(filePath: string): boolean {
   const norm = filePath.replace(/\\/g, '/').toLowerCase()
   const base = basename(filePath).toLowerCase()
   if (
@@ -212,7 +213,9 @@ function isSecretFile(filePath: string): boolean {
     base.endsWith('.p8') ||
     base.endsWith('.kdbx') ||
     base.endsWith('.keychain') ||
-    base.endsWith('.keychain-db')
+    base.endsWith('.keychain-db') ||
+    base.endsWith('.keyring') ||
+    base.endsWith('.kwl')
   ) {
     return true
   }
@@ -235,11 +238,17 @@ function isSecretFile(filePath: string): boolean {
     return true
   }
   if (
+    norm === '/etc/shadow' ||
+    norm === '/etc/gshadow' ||
     norm.endsWith('/.aws/credentials') ||
     norm.endsWith('/.kube/config') ||
     norm.endsWith('/.config/gh/hosts.yml') ||
+    norm.endsWith('/.docker/config.json') ||
     norm.includes('/library/keychains/') ||
     norm.includes('/library/cookies/') ||
+    norm.includes('/.local/share/keyrings/') ||
+    norm.includes('/.local/share/kwalletd/') ||
+    norm.includes('/.gnupg/private-keys-v1.d/') ||
     norm.endsWith('/windows/system32/config/sam') ||
     norm.endsWith('/windows/system32/config/security')
   ) {
@@ -259,16 +268,16 @@ const DANGEROUS_DELETE_TARGET_RE =
   /(?:^|\s|["'])(?:[a-z]:[\\/]+(?=$|\s|["'])|\/(?=$|\s|["'*])|\/\*|\$home\b|%userprofile%|\$env:userprofile|~(?:[\\/]|$|\s)|(?:\.\.[\\/]|^\.\.$)|\.git(?:[\\/]|$|\s)|\.[\\/]*\*?(?=$|\s|["']))/i
 
 const DISK_SHADOW_WIPE_RE =
-  /(?:\bformat-volume\b|\bdiskpart\b|\bcipher\s+\/w\b|\bvssadmin\s+delete\s+shadows\b|\bdiskutil\s+(?:erase\w*|zerodisk|secureerase|partitiondisk|reformat|apfs\s+delete\w*)\b|\btmutil\s+(?:delete|disable)\b|\bdd\b[^\n;|&]*\bof=\/dev\/|\bmkfs(?:\.\w+)?\b)/i
+  /(?:\bformat-volume\b|\bdiskpart\b|\bcipher\s+\/w\b|\bvssadmin\s+delete\s+shadows\b|\bdiskutil\s+(?:erase\w*|zerodisk|secureerase|partitiondisk|reformat|apfs\s+delete\w*)\b|\btmutil\s+(?:delete|disable)\b|\bdd\b[^\n;|&]*\bof=\/dev\/|\bmkfs(?:\.\w+)?\b|\b(?:fdisk|parted|gdisk|sfdisk|wipefs|shred|lvremove|vgremove|pvremove)\b|\bzpool\s+destroy\b|\bzfs\s+destroy\b)/i
 
 const GIT_DESTRUCTION_RE =
   /(?:\bgit(?:\s+(?:-[a-zA-Z0-9]+(?:\s+[^\s;|&]+)?|--[a-zA-Z0-9-]+(?:=[^\s;|&]+)?))*\s+(?:reset\s+--hard\b|clean\s+-(?:[a-z]*f[a-z]*d|[a-z]*d[a-z]*f)[a-z]*\b|push\b[^\n;|&]*(?:\s--force(?:-with-lease)?(?=\s|$)|\s-f(?=\s|$))|checkout\s+--\s+\.(?=$|\s)|restore\s+\.(?=$|\s)))/i
 
 const OS_TAMPERING_RE =
-  /(?:\bbcdedit\b|\breg\s+delete\b|\bsc(?:\.exe)?\s+(?:delete|stop)\b|\bnet\s+(?:user|localgroup)\b|\bset-mppreference\b|\bshutdown\b|\bstop-computer\b|\brestart-computer\b|\bwsl\s+--unregister\b|\bcsrutil\b|\bspctl\s+--(?:master|global)-disable\b|\bnvram\b|\bfdesetup\b|\bdscl\b[^\n;|&]*\s-(?:create|delete|passwd|append)\b|\blaunchctl\s+(?:load|bootstrap|unload|bootout|disable|remove)\b|\bsystemsetup\b|\breboot\b|\btccutil\s+reset\b|\bpfctl\b|\bsudo\b|\badministrator\s+privileges\b|\badministratorprivileges\b)/i
+  /(?:\bbcdedit\b|\breg\s+delete\b|\bsc(?:\.exe)?\s+(?:delete|stop)\b|\bnet\s+(?:user|localgroup)\b|\bset-mppreference\b|\bshutdown\b|\bstop-computer\b|\brestart-computer\b|\bwsl\s+--unregister\b|\bcsrutil\b|\bspctl\s+--(?:master|global)-disable\b|\bnvram\b|\bfdesetup\b|\bdscl\b[^\n;|&]*\s-(?:create|delete|passwd|append)\b|\blaunchctl\s+(?:load|bootstrap|unload|bootout|disable|remove)\b|\bsystemsetup\b|\breboot\b|\btccutil\s+reset\b|\bpfctl\b|\bsudo\b|\bpkexec\b|\bdoas\b|\bsystemctl\s+(?:stop|disable|mask|poweroff|reboot|halt)\b|\b(?:iptables|ip6tables|nft|ufw)\b|\b(?:useradd|userdel|usermod|passwd|chpasswd|visudo)\b|\b(?:poweroff|halt)\b|\bcrontab\b|\bsysctl\s+-w\b|\b(?:modprobe|insmod|rmmod)\b|\badministrator\s+privileges\b|\badministratorprivileges\b)/i
 
 const REMOTE_PIPE_OR_CREDS_RE =
-  /(?:(?:iwr|invoke-webrequest|irm|invoke-restmethod|curl|wget)\b[^\n|]*\|\s*(?:iex|invoke-expression|(?:sudo\s+)?(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:env\s+)?(?:sh|bash|zsh|dash|ksh|python3?|perl|ruby))\b|~\/\.ssh\/id_|\\\.ssh\\id_|(?:chrome|edge|user\s+data)[\\/].*(?:login\s+data|cookies)|\bcmdkey\b|\bsekurlsa\b|\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export|delete-keychain|unlock-keychain|find-certificate|find-identity)\b|library[\\/](?:keychains|cookies)|cookies\.binarycookies)/i
+  /(?:(?:iwr|invoke-webrequest|irm|invoke-restmethod|curl|wget)\b[^\n|]*\|\s*(?:iex|invoke-expression|(?:sudo\s+)?(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:env\s+)?(?:sh|bash|zsh|dash|ksh|python3?|perl|ruby))\b|~\/\.ssh\/id_|\\\.ssh\\id_|(?:chrome|edge|user\s+data)[\\/].*(?:login\s+data|cookies)|\bcmdkey\b|\bsekurlsa\b|\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export|delete-keychain|unlock-keychain|find-certificate|find-identity)\b|library[\\/](?:keychains|cookies)|cookies\.binarycookies|\bsecret-tool\s+(?:lookup|search)\b|\/etc\/g?shadow\b|\.local\/share\/(?:keyrings|kwalletd)\b)/i
 
 function decodePowerShellEncodedCommand(cmd: string): { decoded?: string; error?: boolean } {
   const encMatch = cmd.match(
@@ -305,7 +314,17 @@ function isRecklessSegment(segment: string, cwd?: string, extraDataDir?: string)
   }
   const posixDeobf = deobfuscatePosixShell(segment)
   if (posixDeobf !== segment && isRecklessSegment(posixDeobf, cwd, extraDataDir)) return true
-  if (/[``^]/.test(segment) && /(?:-encodedcommand|-enc|-e)/i.test(segment)) return true
+  if (/[`^]/.test(segment)) {
+    const deobf = segment.replace(/[`^]/g, '')
+    if (
+      /\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b/i.test(deobf) &&
+      /(?:^|\s)-(?:e(?:n(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)?)\s+[A-Za-z0-9+/=]{8,}/i.test(
+        deobf,
+      )
+    ) {
+      return true
+    }
+  }
   if (DISK_SHADOW_WIPE_RE.test(segment)) return true
   if (RECURSIVE_DELETE_CMD_RE.test(segment) && DANGEROUS_DELETE_TARGET_RE.test(segment)) return true
 
@@ -607,8 +626,9 @@ export function classifyRisk(
   }
 
   if (lowerTool === 'code_query') {
-    const isSecret = containsSecretFile(allPaths)
-    if (isSecret) {
+    const ops = Array.isArray(args.ops) ? args.ops : []
+    const secretOps = allPaths.filter((p) => isSecretFile(p))
+    if (secretOps.length > 0 && (ops.length <= 1 || secretOps.length >= allPaths.length)) {
       return {
         tier: 'T2',
         action: 'ask',
@@ -798,7 +818,17 @@ export function classifyRisk(
       ? args.commands.filter((c): c is string => typeof c === 'string').join('\n')
       : ''
     const stdin = typeof args.stdin === 'string' ? args.stdin : ''
-    const fullExecText = `${cmd}\n${batchCmds}\n${stdin}`
+    const envRaw = typeof args.env === 'string' ? args.env : ''
+    const envValues: string[] = []
+    if (envRaw) {
+      for (const line of envRaw.split(/\r?\n/)) {
+        const trimmedStart = line.trimStart()
+        if (!trimmedStart.trim() || trimmedStart.startsWith('#')) continue
+        const eq = line.indexOf('=')
+        if (eq > 0) envValues.push(line.slice(eq + 1))
+      }
+    }
+    const fullExecText = `${cmd}\n${batchCmds}\n${stdin}\n${envValues.join('\n')}`
 
     let firstAsk: PolicyClassification | null = null
     const noteAsk = (reason: string, summary: string): void => {
@@ -812,6 +842,28 @@ export function classifyRisk(
           reversible: false,
           category: 'exec',
         },
+      }
+    }
+
+    for (const val of envValues) {
+      if (isSelfProtected(val, dataDir, execCwd)) {
+        return {
+          tier: 'T3',
+          action: 'deny',
+          reason: 'Access denied: command env targets self-protected path',
+          consequences: {
+            summary: 'Denied command env targeting self-protected path',
+            affectedPaths: allPaths,
+            reversible: false,
+            category: 'system',
+          },
+        }
+      }
+      if (isSecretFile(val)) {
+        noteAsk(
+          'Command env targets secret file',
+          'Executed command with env referencing secret file',
+        )
       }
     }
     const pipelines = splitCommandPipelines(fullExecText)

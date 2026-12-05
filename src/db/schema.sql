@@ -67,14 +67,6 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   created_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS auth_guard (
-  guard_key TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('tx','ip')),
-  failures INTEGER NOT NULL DEFAULT 0,
-  locked_until INTEGER,
-  updated_at INTEGER NOT NULL
-) STRICT;
-
 CREATE TABLE IF NOT EXISTS mcp_sessions (
   session_id TEXT PRIMARY KEY,
   family_id TEXT NOT NULL REFERENCES oauth_families(family_id),
@@ -85,45 +77,10 @@ CREATE TABLE IF NOT EXISTS mcp_sessions (
   closed_at INTEGER
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS mcp_streams (
-  stream_id TEXT PRIMARY KEY,
-  session_id TEXT NOT NULL REFERENCES mcp_sessions(session_id),
-  call_id TEXT,
-  status TEXT NOT NULL CHECK (status IN ('open','closed','interrupted')),
-  next_seq INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL,
-  closed_at INTEGER
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS sse_events (
-  stream_id TEXT NOT NULL REFERENCES mcp_streams(stream_id),
-  seq INTEGER NOT NULL,
-  event_type TEXT NOT NULL DEFAULT 'message',
-  data_json TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (stream_id, seq)
-) STRICT;
-
-CREATE TRIGGER IF NOT EXISTS trg_sse_events_no_update
-BEFORE UPDATE ON sse_events
-BEGIN
-  SELECT RAISE(ABORT, 'sse_events is append-only');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_sse_events_guarded_delete
-BEFORE DELETE ON sse_events
-WHEN EXISTS (SELECT 1 FROM mcp_streams s WHERE s.stream_id = OLD.stream_id AND s.status = 'open')
-  OR OLD.created_at > (CAST(unixepoch('subsec') * 1000 AS INTEGER) - 86400000)
-BEGIN
-  SELECT RAISE(ABORT, 'sse_events cannot be deleted while stream is open or within 24h retention');
-END;
-
 CREATE TABLE IF NOT EXISTS calls (
   call_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES mcp_sessions(session_id),
-  stream_id TEXT REFERENCES mcp_streams(stream_id),
   tool_name TEXT NOT NULL,
-  idempotency_key TEXT,
   args_digest TEXT NOT NULL,
   outcome TEXT NOT NULL CHECK (outcome IN ('running','ok','error','cancelled','interrupted')),
   error_code TEXT,
@@ -132,7 +89,6 @@ CREATE TABLE IF NOT EXISTS calls (
   ended_at INTEGER
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_calls_dedup ON calls (session_id, tool_name, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_calls_outcome ON calls (outcome);
 
 CREATE TABLE IF NOT EXISTS fs_observations (
@@ -168,23 +124,6 @@ CREATE TABLE IF NOT EXISTS patch_files (
   post_exists INTEGER NOT NULL,
   conflict_reason TEXT,
   PRIMARY KEY (patch_id, file_path)
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS jobs (
-  job_id TEXT PRIMARY KEY,
-  session_id TEXT NOT NULL REFERENCES mcp_sessions(session_id),
-  shell TEXT NOT NULL CHECK (shell IN ('powershell','cmd','bash')),
-  command_preview TEXT NOT NULL,
-  cwd TEXT NOT NULL,
-  wrapper_pid INTEGER,
-  pgid INTEGER,
-  status TEXT NOT NULL CHECK (status IN ('running','exited','killed','timeout','lost')),
-  exit_code INTEGER,
-  total_bytes INTEGER NOT NULL DEFAULT 0,
-  model_cursor INTEGER NOT NULL DEFAULT 0,
-  spill_path TEXT,
-  started_at INTEGER NOT NULL,
-  ended_at INTEGER
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS approvals (

@@ -57,42 +57,6 @@ function assertBudget(value: number, name: string): void {
   }
 }
 
-export class ItemRetainer<T> {
-  private readonly maxItems: number
-  private readonly items: T[] = []
-  private seen = 0
-  private omittedCount = 0
-
-  constructor(strategy: ItemRetentionStrategy) {
-    assertBudget(strategy.maxItems, 'maxItems')
-    this.maxItems = strategy.maxItems
-  }
-
-  push(item: T): PushDecision {
-    this.seen++
-    if (this.items.length < this.maxItems) {
-      this.items.push(item)
-      return { kept: true, truncated: false }
-    }
-    this.omittedCount++
-    return {
-      kept: false,
-      truncated: true,
-    }
-  }
-
-  finish(): RetainedItems<T> {
-    const truncated = this.omittedCount > 0
-    return {
-      items: this.items,
-      truncated,
-      seen: this.seen,
-      kept: this.items.length,
-      omitted: truncated ? { kind: 'exact', count: this.omittedCount } : { kind: 'none' },
-    }
-  }
-}
-
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
@@ -259,26 +223,6 @@ function concat(chunks: readonly Uint8Array[]): Uint8Array {
     offset += chunk.length
   }
   return out
-}
-
-export function describeOmitted(omitted: Omitted, unit: RetentionNotice['unit']): string {
-  switch (omitted.kind) {
-    case 'none':
-      return ''
-    case 'exact':
-      return `Omitted ${omitted.count} ${unit}.`
-    case 'unknown':
-      return `More ${unit} were omitted.`
-  }
-}
-
-export function formatRetentionNotice(
-  notice: RetentionNotice,
-  recovery: (notice: RetentionNotice) => string,
-): string {
-  return [describeOmitted(notice.omitted, notice.unit), recovery(notice)]
-    .filter((part) => part.length > 0)
-    .join(' ')
 }
 
 export function truncateWithoutSplittingSurrogatePair(text: string, maxChars: number): string {

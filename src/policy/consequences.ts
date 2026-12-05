@@ -153,6 +153,7 @@ export function captureWorkspaceSnapshot(
  * Computes the difference between two workspace snapshots.
  */
 export function diffSnapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot): SnapshotDiff {
+  const truncated = before.truncated || after.truncated
   const created: string[] = []
   const modified: string[] = []
   const deleted: string[] = []
@@ -160,15 +161,17 @@ export function diffSnapshots(before: WorkspaceSnapshot, after: WorkspaceSnapsho
   for (const [path, afterEntry] of after.files) {
     const beforeEntry = before.files.get(path)
     if (!beforeEntry) {
-      created.push(path)
+      if (!truncated) created.push(path)
     } else if (beforeEntry.size !== afterEntry.size || beforeEntry.mtimeMs !== afterEntry.mtimeMs) {
       modified.push(path)
     }
   }
 
-  for (const path of before.files.keys()) {
-    if (!after.files.has(path)) {
-      deleted.push(path)
+  if (!truncated) {
+    for (const path of before.files.keys()) {
+      if (!after.files.has(path)) {
+        deleted.push(path)
+      }
     }
   }
 
@@ -180,6 +183,6 @@ export function diffSnapshots(before: WorkspaceSnapshot, after: WorkspaceSnapsho
     created,
     modified,
     deleted,
-    truncated: before.truncated || after.truncated,
+    truncated,
   }
 }

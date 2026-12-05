@@ -31,12 +31,12 @@ function expandWinEnv(value: string): string {
 }
 
 function defaultDataDir(): string {
-  if (!IS_WIN) return join(homedir(), '.mcpharness')
+  if (!IS_WIN) return join(homedir(), '.mcph')
   const localAppData = process.env.LOCALAPPDATA
   if (!localAppData) {
     throw new HarnessError('LOCALAPPDATA environment variable is not set', 'INTERNAL')
   }
-  return join(localAppData, 'mcpharness')
+  return join(localAppData, 'mcph')
 }
 
 function detectFixedDriveRoots(): readonly string[] {
@@ -121,7 +121,7 @@ function detectTailscaleHostname(): string | undefined {
 
 /**
  * Load mcph configuration from explicit path, ./mcph.config.json, or the data dir's config.json
- * (%LOCALAPPDATA%\mcpharness on Windows, ~/.mcpharness on macOS).
+ * (%LOCALAPPDATA%\mcph on Windows, ~/.mcph on macOS/Linux).
  */
 export function loadConfig(argv: readonly string[] = process.argv.slice(2)): McphConfig {
   const dataDirDefault = defaultDataDir()
@@ -204,6 +204,19 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
       ? raw.holdMs
       : 45000
 
+  const envApprovalMs = process.env.MCPH_APPROVAL_TIMEOUT_MS
+    ? Number(process.env.MCPH_APPROVAL_TIMEOUT_MS)
+    : undefined
+  const rawApprovalMs =
+    typeof raw.approvalTimeoutMs === 'number' ? raw.approvalTimeoutMs : envApprovalMs
+  const approvalTimeoutMs =
+    rawApprovalMs !== undefined &&
+    Number.isInteger(rawApprovalMs) &&
+    rawApprovalMs >= 1000 &&
+    rawApprovalMs <= 300_000
+      ? rawApprovalMs
+      : 60_000
+
   const enableCodeMode = raw.enableCodeMode !== false
   const tailscaleHostname =
     typeof raw.tailscaleHostname === 'string' && raw.tailscaleHostname.trim() !== ''
@@ -227,6 +240,7 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
     tailscaleHostname,
     skillDirs,
     holdMs,
+    approvalTimeoutMs,
     enableCodeMode,
   }
 }

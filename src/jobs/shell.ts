@@ -35,6 +35,28 @@ export const ENCODING_PREAMBLE = [
 export const ENCODING_EPILOGUE =
   '\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
 
+export const BLOCKED_CALLER_ENV_KEYS = new Set([
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'LD_AUDIT',
+  'BASH_ENV',
+  'ENV',
+  'CDPATH',
+  'PROMPT_COMMAND',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+  'IFS',
+])
+
+export function isBlockedCallerEnvKey(key: string): boolean {
+  const upper = key.toUpperCase()
+  return BLOCKED_CALLER_ENV_KEYS.has(upper) || upper.startsWith('DYLD_')
+}
+
 export const SAFE_ENV_ALLOWLIST = [
   'PATH',
   'SystemRoot',
@@ -65,6 +87,13 @@ export const SAFE_ENV_ALLOWLIST = [
   'XDG_CONFIG_HOME',
   'XDG_CACHE_HOME',
   'XDG_DATA_HOME',
+  'XDG_RUNTIME_DIR',
+  'XDG_SESSION_TYPE',
+  'XDG_CURRENT_DESKTOP',
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'XAUTHORITY',
+  'DBUS_SESSION_BUS_ADDRESS',
   'DEVELOPER_DIR',
   'SDKROOT',
 ] as const
@@ -107,7 +136,12 @@ export function resolvePwshPath(
       if (candidateExists(candidate)) return candidate
     }
   } else {
-    for (const candidate of ['/opt/homebrew/bin/pwsh', '/usr/local/bin/pwsh', '/usr/bin/pwsh']) {
+    for (const candidate of [
+      '/opt/homebrew/bin/pwsh',
+      '/usr/local/bin/pwsh',
+      '/usr/bin/pwsh',
+      '/snap/bin/pwsh',
+    ]) {
       if (candidateExists(candidate)) return candidate
     }
   }
@@ -120,10 +154,12 @@ const POSIX_FALLBACK_PATH_DIRS = [
   '/opt/homebrew/bin',
   '/opt/homebrew/sbin',
   '/usr/local/bin',
+  '/usr/local/sbin',
   '/usr/bin',
   '/bin',
   '/usr/sbin',
   '/sbin',
+  '/snap/bin',
 ] as const
 
 export function scrubbedParentEnv(
@@ -161,6 +197,7 @@ export function childEnv(extra?: Readonly<Record<string, string | undefined>>): 
   if (process.platform !== 'win32') {
     const res: Record<string, string> = { ...env }
     for (const [k, v] of Object.entries(extra)) {
+      if (isBlockedCallerEnvKey(k)) continue
       if (v !== undefined) {
         res[k] = v
       } else {
@@ -172,6 +209,7 @@ export function childEnv(extra?: Readonly<Record<string, string | undefined>>): 
 
   let entries: [string, string][] = Object.entries(env)
   for (const [key, value] of Object.entries(extra)) {
+    if (isBlockedCallerEnvKey(key)) continue
     const normalized = key.toUpperCase()
     entries = entries.filter(([inherited]) => inherited.toUpperCase() !== normalized)
     if (value !== undefined) {
@@ -303,7 +341,9 @@ ${command}${ENCODING_EPILOGUE}`
 
   if (shell === 'bash') {
     const bashExe =
-      process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : '/bin/bash'
+      process.platform === 'win32'
+        ? 'C:\\Program Files\\Git\\bin\\bash.exe'
+        : (['/bin/bash', '/usr/bin/bash'].find(candidateExists) ?? '/bin/bash')
     const args = ['--noprofile', '--norc', '-c', command]
     const rawCmdLine = toCmdLine(bashExe, args)
     return {

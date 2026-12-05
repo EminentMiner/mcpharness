@@ -20,18 +20,49 @@ export class HarnessDb {
     this.raw.exec('PRAGMA synchronous = NORMAL;')
     const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8')
     this.raw.exec(schema)
-    // Migration: CREATE TABLE IF NOT EXISTS skips existing tables, so add columns added later.
-    const handoffCols = this.raw.prepare('PRAGMA table_info(workspace_handoff)').all() as Array<{
-      name: string
-    }>
-    if (handoffCols.length > 0 && !handoffCols.some((c) => c.name === 'activity_json')) {
-      this.raw.exec('ALTER TABLE workspace_handoff ADD COLUMN activity_json TEXT;')
+    const verRow = this.raw.prepare('PRAGMA user_version;').get() as
+      | { user_version?: number }
+      | undefined
+    const userVersion = verRow?.user_version ?? 0
+    if (userVersion < 1) {
+      const handoffCols = this.raw.prepare('PRAGMA table_info(workspace_handoff)').all() as Array<{
+        name: string
+      }>
+      if (handoffCols.length > 0 && !handoffCols.some((c) => c.name === 'activity_json')) {
+        this.raw.exec('ALTER TABLE workspace_handoff ADD COLUMN activity_json TEXT;')
+      }
+      const obsCols = this.raw.prepare('PRAGMA table_info(fs_observations)').all() as Array<{
+        name: string
+      }>
+      if (obsCols.length > 0 && !obsCols.some((c) => c.name === 'transport_id')) {
+        this.raw.exec('ALTER TABLE fs_observations ADD COLUMN transport_id TEXT;')
+      }
+      const r1 = this.raw
+        .prepare(
+          "UPDATE calls SET result_json = NULL WHERE outcome = 'ok' AND result_json IS NOT NULL",
+        )
+        .run()
+      const r2 = this.raw
+        .prepare(
+          "UPDATE patch_files SET pre_content = NULL WHERE pre_content IS NOT NULL AND patch_id IN (SELECT patch_id FROM patch_journal WHERE status = 'committed')",
+        )
+        .run()
+      this.raw.exec('PRAGMA user_version = 1;')
+      if (dbPath !== ':memory:' && (Number(r1.changes) > 0 || Number(r2.changes) > 0)) {
+        this.raw.exec('VACUUM;')
+      }
     }
-    const obsCols = this.raw.prepare('PRAGMA table_info(fs_observations)').all() as Array<{
-      name: string
-    }>
-    if (obsCols.length > 0 && !obsCols.some((c) => c.name === 'transport_id')) {
-      this.raw.exec('ALTER TABLE fs_observations ADD COLUMN transport_id TEXT;')
+    if (userVersion < 2) {
+      this.raw.exec(`
+        DROP TRIGGER IF EXISTS trg_sse_events_no_update;
+        DROP TRIGGER IF EXISTS trg_sse_events_guarded_delete;
+        DROP INDEX IF EXISTS idx_calls_dedup;
+        DROP TABLE IF EXISTS sse_events;
+        DROP TABLE IF EXISTS mcp_streams;
+        DROP TABLE IF EXISTS jobs;
+        DROP TABLE IF EXISTS auth_guard;
+        PRAGMA user_version = 2;
+      `)
     }
 
     if (dbPath !== ':memory:') {
@@ -43,6 +74,13 @@ export class HarnessDb {
           `Expected journal_mode WAL, got ${String(modeRes?.journal_mode)}`,
           'INTERNAL',
         )
+      }
+      if (!IS_WIN) {
+        for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+          try {
+            if (existsSync(p)) chmodSync(p, 0o600)
+          } catch {}
+        }
       }
     }
     const trigRes = this.raw.prepare('PRAGMA recursive_triggers;').get() as

@@ -2,6 +2,7 @@
  * CLI and server entrypoint for mcph.
  */
 
+import { spawn } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ensureNativeBinary } from '../native/build.ts'
@@ -20,7 +21,9 @@ import { HttpHarnessServer } from './http/server.ts'
 import { showConsentDialog } from './http/toast.ts'
 import { JobManager } from './jobs/jobs.ts'
 import { Logger } from './log.ts'
+import { IS_WIN } from './platform.ts'
 import { PolicyGate } from './policy/gate.ts'
+import { cleanOldSpills } from './retention/spill.ts'
 import { discoverSkills } from './skills/skills.ts'
 import { createArtifactTool } from './tools/artifact.ts'
 import { createBrowserTool } from './tools/browser.ts'
@@ -45,21 +48,57 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     return
   }
 
+  if (command === 'supervise') {
+    if (!IS_WIN) {
+      console.log(
+        'Supervised launcher.exe is Windows-only; use systemd/launchd or `npm start` on POSIX.',
+      )
+      db.close()
+      return
+    }
+    const launcherCs = resolve(import.meta.dirname, '../native/launcher.cs')
+    const launcherExe = ensureNativeBinary('launcher', [launcherCs], {
+      dataDir: config.dataDir,
+      target: 'winexe',
+    })
+    const rootDir = resolve(import.meta.dirname, '..')
+    const child = spawn(
+      launcherExe,
+      [`--root=${rootDir}`, `--node=${process.execPath}`, ...argv.slice(1)],
+      { detached: true, stdio: 'ignore', windowsHide: true },
+    )
+    child.unref()
+    console.log(
+      `mcph launcher started (pid ${child.pid ?? 'unknown'}). Logs: ${join(config.dataDir, 'logs')}`,
+    )
+    db.close()
+    return
+  }
+
   if (command === 'start' || command === '') {
     const jobwrapCs = resolve(import.meta.dirname, '../native/jobwrap.cs')
     const jobwrapExe = ensureNativeBinary('jobwrap', [jobwrapCs], { dataDir: config.dataDir })
 
     await recoverOnStartup(db)
+    cleanOldSpills(config.dataDir)
 
     const logger = new Logger(join(config.dataDir, 'logs'))
     const jobs = new JobManager({ dataDir: config.dataDir, logger })
-    const gate = new PolicyGate({ db, config })
+    let adminHandler: AdminHandler | undefined
+    const gate = new PolicyGate({
+      db,
+      config,
+      isOwnerPresent: () => adminHandler?.hasActiveOwner() ?? false,
+    })
     const artifactStore = new ArtifactStore({ db, config })
     const browserManager = new BrowserManager({
       config,
       isAgentOwnedPort: makeAgentOwnedPortChecker(jobwrapExe),
     })
-    const desktopSidecar = new DesktopSidecar({ dataDir: config.dataDir })
+    const desktopSidecar = new DesktopSidecar({
+      dataDir: config.dataDir,
+      adminPort: config.adminPort,
+    })
     const codeModeManager = config.enableCodeMode
       ? new CodeModeManager({ holdMs: config.holdMs })
       : null
@@ -108,7 +147,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     })
     const skills = discoverSkills(config.skillDirs, config.defaultCwd)
 
-    const adminHandler = new AdminHandler({
+    adminHandler = new AdminHandler({
       db,
       adminPort: config.adminPort,
       gate,

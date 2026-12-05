@@ -8,13 +8,14 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { HarnessError } from '../src/errors.ts'
 
 export interface BuildNativeOptions {
@@ -29,13 +30,25 @@ export interface BuildNativeOptions {
  * executable launcher in dataDir/bin, so callers spawn it exactly like the Windows .exe.
  */
 export function ensurePosixHelper(name: string, dataDir: string): string {
-  const script = join(import.meta.dirname, 'posix', `${name}.ts`)
+  const posixDir = join(import.meta.dirname, 'posix')
+  const script = join(posixDir, `${name}.ts`)
   if (!existsSync(script)) {
     throw new HarnessError(`No ${name} helper for ${process.platform}`, 'SPAWN_FAILED')
   }
   const q = (s: string) => `'${s.replaceAll("'", "'\\''")}'`
   const body = `#!/bin/sh\nexec ${q(process.execPath)} ${q(script)} "$@"\n`
-  const hash = createHash('sha256').update(body).update(readFileSync(script)).digest('hex')
+  const hasher = createHash('sha256').update(body)
+  // Hash all sibling POSIX helper modules so edits to imported helpers (e.g. desk-linux.ts) invalidate the launcher.
+  const posixFiles = readdirSync(posixDir)
+    .filter((f) => f.endsWith('.ts'))
+    .sort()
+  for (const f of posixFiles) {
+    hasher
+      .update(f)
+      .update('\0')
+      .update(readFileSync(join(posixDir, f)))
+  }
+  const hash = hasher.digest('hex')
   const binDir = join(dataDir, 'bin')
   mkdirSync(binDir, { recursive: true })
   const outPath = join(binDir, `${name}-${hash.slice(0, 12)}`)
@@ -45,7 +58,22 @@ export function ensurePosixHelper(name: string, dataDir: string): string {
     chmodSync(tmp, 0o755)
     renameSync(tmp, outPath)
   }
+  pruneOldBinaries(binDir, name, `${name}-${hash.slice(0, 12)}`)
   return outPath
+}
+
+function pruneOldBinaries(binDir: string, name: string, keepFile: string): void {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(`^${escaped}-[0-9a-f]{12}(\\.exe)?$`)
+  try {
+    for (const entry of readdirSync(binDir)) {
+      if (entry !== keepFile && re.test(entry)) {
+        try {
+          unlinkSync(join(binDir, entry))
+        } catch {}
+      }
+    }
+  } catch {}
 }
 
 /**
@@ -101,7 +129,7 @@ export function ensureNativeBinary(
     if (!existsSync(file)) {
       throw new HarnessError(`C# source file not found: ${file}`, 'FS_NOT_FOUND')
     }
-    updateHashField(hash, file)
+    updateHashField(hash, basename(file).toLowerCase())
     const content = readFileSync(file)
     updateHashField(hash, content)
     contents.push({ file, content })
@@ -111,6 +139,7 @@ export function ensureNativeBinary(
   const outPath = join(binDir, `${name}-${hash12}.exe`)
 
   if (existsSync(outPath)) {
+    pruneOldBinaries(binDir, name, `${name}-${hash12}.exe`)
     return outPath
   }
 
@@ -152,6 +181,7 @@ export function ensureNativeBinary(
     }
 
     renameSync(tmpPath, outPath)
+    pruneOldBinaries(binDir, name, `${name}-${hash12}.exe`)
     return outPath
   } finally {
     for (const tmpCs of tmpCsPaths) {

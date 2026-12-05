@@ -133,6 +133,13 @@ export class AdminHandler {
     return true
   }
 
+  /** True while an authenticated admin dashboard session or live approval stream is active. */
+  public hasActiveOwner(): boolean {
+    const now = Date.now()
+    for (const [id, exp] of this.sessions) if (exp <= now) this.sessions.delete(id)
+    return this.sessions.size > 0 || this.gate.hasApprovalListeners()
+  }
+
   /** Mint a random 32-byte session id, remember it server-side, and return the signed cookie value. */
   private createSession(): string {
     const now = Date.now()
@@ -275,6 +282,23 @@ export class AdminHandler {
     }
   }
 
+  private consumeBootstrapToken(token: string | undefined | null): boolean {
+    if (!token) return false
+    const hash = createHash('sha256').update(token).digest('hex')
+    const storedHashRow = this.db
+      .prepare('SELECT value FROM meta WHERE key = ?')
+      .get('admin_bootstrap_hash') as { value?: string } | undefined
+    const expiresRow = this.db
+      .prepare('SELECT value FROM meta WHERE key = ?')
+      .get('admin_bootstrap_expires_at') as { value?: string } | undefined
+    const expiresAt = expiresRow ? Number(expiresRow.value) : 0
+    if (storedHashRow?.value !== hash || Date.now() >= expiresAt) return false
+    this.db
+      .prepare('DELETE FROM meta WHERE key IN (?, ?)')
+      .run('admin_bootstrap_hash', 'admin_bootstrap_expires_at')
+    return true
+  }
+
   /**
    * Checks the local admin host and accepts POSTs only from the dashboard origin.
    * HTTPS is accepted for tailnet access. The initial login uses a single-use bootstrap token before a CSRF token exists.
@@ -319,29 +343,14 @@ export class AdminHandler {
     const isAuthenticated = this.verifyCookie(sessionCookie)
 
     if (pathname === '/login' && method === 'GET') {
-      const token = urlObj.searchParams.get('token')
-      if (token) {
-        const hash = createHash('sha256').update(token).digest('hex')
-        const storedHashRow = this.db
-          .prepare('SELECT value FROM meta WHERE key = ?')
-          .get('admin_bootstrap_hash') as { value?: string } | undefined
-        const expiresRow = this.db
-          .prepare('SELECT value FROM meta WHERE key = ?')
-          .get('admin_bootstrap_expires_at') as { value?: string } | undefined
-        const expiresAt = expiresRow ? Number(expiresRow.value) : 0
-
-        if (storedHashRow?.value === hash && Date.now() < expiresAt) {
-          this.db
-            .prepare('DELETE FROM meta WHERE key IN (?, ?)')
-            .run('admin_bootstrap_hash', 'admin_bootstrap_expires_at')
-          const signed = this.createSession()
-          res.writeHead(302, {
-            'Set-Cookie': this.sessionCookieHeader(signed, req),
-            Location: '/',
-          })
-          res.end()
-          return
-        }
+      if (this.consumeBootstrapToken(urlObj.searchParams.get('token'))) {
+        const signed = this.createSession()
+        res.writeHead(302, {
+          'Set-Cookie': this.sessionCookieHeader(signed, req),
+          Location: '/',
+        })
+        res.end()
+        return
       }
 
       const nonce = newNonce()
@@ -353,27 +362,7 @@ export class AdminHandler {
 
     if (pathname === '/login' && method === 'POST') {
       const body = await this.parseBody(req)
-      const token = body['token']
-      let success = false
-      if (token) {
-        const hash = createHash('sha256').update(token).digest('hex')
-        const storedHashRow = this.db
-          .prepare('SELECT value FROM meta WHERE key = ?')
-          .get('admin_bootstrap_hash') as { value?: string } | undefined
-        const expiresRow = this.db
-          .prepare('SELECT value FROM meta WHERE key = ?')
-          .get('admin_bootstrap_expires_at') as { value?: string } | undefined
-        const expiresAt = expiresRow ? Number(expiresRow.value) : 0
-
-        if (storedHashRow?.value === hash && Date.now() < expiresAt) {
-          this.db
-            .prepare('DELETE FROM meta WHERE key IN (?, ?)')
-            .run('admin_bootstrap_hash', 'admin_bootstrap_expires_at')
-          success = true
-        }
-      }
-
-      if (success) {
+      if (this.consumeBootstrapToken(body.token)) {
         const signed = this.createSession()
         res.writeHead(302, {
           'Set-Cookie': this.sessionCookieHeader(signed, req),

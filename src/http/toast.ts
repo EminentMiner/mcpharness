@@ -1,10 +1,12 @@
 /**
  * Owner-facing prompts: approval notifications and the connection consent dialog.
- * Windows uses a WinRT toast and a MessageBox; macOS uses osascript (JavaScript for Automation).
- * Caller text always travels in env vars, never in script source.
+ * Windows uses a WinRT toast and a MessageBox; macOS uses osascript (JXA);
+ * Linux uses notify-send and zenity/kdialog when a graphical session is active.
+ * Caller text always travels in env vars or argv, never in script source.
  */
 
 import { spawn } from 'node:child_process'
+import { firstExisting } from '../platform.ts'
 
 export interface ApprovalToastOptions {
   readonly summary: string
@@ -74,11 +76,32 @@ export function sendApprovalToast(options: ApprovalToastOptions): void {
     return
   }
 
-  if (process.platform !== 'win32' && process.platform !== 'darwin') return
-  const inv =
-    process.platform === 'darwin'
-      ? buildMacNotification(options)
-      : buildApprovalToastInvocation(options)
+  if (
+    process.platform !== 'win32' &&
+    process.platform !== 'darwin' &&
+    process.platform !== 'linux'
+  ) {
+    return
+  }
+  let inv: {
+    readonly file: string
+    readonly args: readonly string[]
+    readonly env: Readonly<Record<string, string>>
+  }
+  if (process.platform === 'darwin') {
+    inv = buildMacNotification(options)
+  } else if (process.platform === 'linux') {
+    if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return
+    const notifySend = firstExisting([
+      '/usr/bin/notify-send',
+      '/bin/notify-send',
+      '/usr/local/bin/notify-send',
+    ])
+    if (!notifySend) return
+    inv = buildLinuxNotification(options, notifySend)
+  } else {
+    inv = buildApprovalToastInvocation(options)
+  }
   try {
     const child = spawn(inv.file, [...inv.args], {
       detached: true,
@@ -111,6 +134,79 @@ export function buildMacNotification(options: ApprovalToastOptions): {
       MCPH_NOTE_TEXT: `${dialogSafe(options.toolName, 60)}: ${dialogSafe(options.summary, 160)} (open ${dialogSafe(options.adminUrl, 120)})`,
     },
   }
+}
+
+/** Pure: the notify-send invocation for a Linux approval notification. */
+export function buildLinuxNotification(
+  options: ApprovalToastOptions,
+  notifySendPath = '/usr/bin/notify-send',
+): {
+  readonly file: string
+  readonly args: readonly string[]
+  readonly env: Readonly<Record<string, string>>
+} {
+  return {
+    file: notifySendPath,
+    args: [
+      '--urgency=critical',
+      '--app-name=mcph',
+      '--',
+      `mcph approval required [${dialogSafe(options.tier, 20)}]`,
+      `${dialogSafe(options.toolName, 60)}: ${dialogSafe(options.summary, 160)} (open ${dialogSafe(options.adminUrl, 120)})`,
+    ],
+    env: {},
+  }
+}
+
+/** Pure: builds a Linux zenity or kdialog consent invocation. */
+export function buildLinuxConsentInvocation(
+  info: ConsentDialogInfo,
+  tool: { readonly kind: 'zenity' | 'kdialog'; readonly path: string },
+): { readonly file: string; readonly args: readonly string[] } {
+  const text = buildConsentDialogText(info)
+  if (tool.kind === 'zenity') {
+    return {
+      file: tool.path,
+      args: [
+        '--question',
+        '--no-markup',
+        '--default-cancel',
+        '--icon=dialog-warning',
+        '--title=mcph - approve connection',
+        '--ok-label=Approve',
+        '--cancel-label=Deny',
+        `--text=${text}`,
+      ],
+    }
+  }
+  return {
+    file: tool.path,
+    args: [
+      '--title',
+      'mcph - approve connection',
+      '--yes-label',
+      'Deny',
+      '--no-label',
+      'Approve',
+      '--cancel-label',
+      'Cancel',
+      '--warningyesnocancel',
+      text,
+    ],
+  }
+}
+
+/** Pure: maps zenity/kdialog exit codes to ConsentDialogResult (Esc/Enter/Cancel on kdialog all deny). */
+export function mapLinuxConsentExitCode(
+  kind: 'zenity' | 'kdialog',
+  code: number | null,
+): ConsentDialogResult {
+  if (kind === 'kdialog') {
+    if (code === 1) return 'approve'
+    if (code === 0 || code === 2) return 'deny'
+    return 'unavailable'
+  }
+  return code === 0 ? 'approve' : code === 1 ? 'deny' : 'unavailable'
 }
 
 export interface ConsentDialogInfo {
@@ -221,17 +317,40 @@ export function buildConsentDialogText(info: ConsentDialogInfo): string {
 }
 
 /**
- * Show a blocking native Approve/Deny dialog (Windows MessageBox, macOS dialog) on the owner's desktop. "No" is the default
- * button so a stray Enter never approves. Resolves 'timeout' when timeoutMs elapses or the
- * optional signal aborts (the dialog process is killed in both cases).
+ * Show a blocking native Approve/Deny dialog (Windows MessageBox, macOS dialog, Linux zenity/kdialog)
+ * on the owner's desktop. "No"/"Deny" is the default button where supported so a stray Enter never
+ * approves. Resolves 'timeout' when timeoutMs elapses or the optional signal aborts (the dialog
+ * process is killed in both cases).
  */
 export function showConsentDialog(
   info: ConsentDialogInfo,
   opts: { readonly timeoutMs: number; readonly signal?: AbortSignal },
 ): Promise<ConsentDialogResult> {
   const mac = process.platform === 'darwin'
-  if (process.env.MCPH_DISABLE_TOAST === '1' || (process.platform !== 'win32' && !mac)) {
+  const linux = process.platform === 'linux'
+  if (process.env.MCPH_DISABLE_TOAST === '1' || (process.platform !== 'win32' && !mac && !linux)) {
     return Promise.resolve('unavailable')
+  }
+
+  let linuxInv: { readonly file: string; readonly args: readonly string[] } | undefined
+  let linuxKind: 'zenity' | 'kdialog' | undefined
+  if (linux) {
+    if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+      return Promise.resolve('unavailable')
+    }
+    const zenity = firstExisting(['/usr/bin/zenity', '/bin/zenity', '/usr/local/bin/zenity'])
+    const kdialog = zenity
+      ? undefined
+      : firstExisting(['/usr/bin/kdialog', '/bin/kdialog', '/usr/local/bin/kdialog'])
+    if (zenity) {
+      linuxKind = 'zenity'
+      linuxInv = buildLinuxConsentInvocation(info, { kind: 'zenity', path: zenity })
+    } else if (kdialog) {
+      linuxKind = 'kdialog'
+      linuxInv = buildLinuxConsentInvocation(info, { kind: 'kdialog', path: kdialog })
+    } else {
+      return Promise.resolve('unavailable')
+    }
   }
 
   const text = buildConsentDialogText(info)
@@ -246,7 +365,7 @@ export function showConsentDialog(
       opts.signal?.removeEventListener('abort', onAbort)
       try {
         child?.kill()
-        if (mac && child && child.exitCode === null) {
+        if ((mac || linux) && child && child.exitCode === null) {
           const toKill = child
           setTimeout(() => {
             try {
@@ -261,26 +380,26 @@ export function showConsentDialog(
 
     let child: ReturnType<typeof spawn> | undefined
     try {
-      child = spawn(
-        mac ? '/usr/bin/osascript' : 'powershell.exe',
-        mac
+      const cmdFile = linuxInv ? linuxInv.file : mac ? '/usr/bin/osascript' : 'powershell.exe'
+      const cmdArgs = linuxInv
+        ? [...linuxInv.args]
+        : mac
           ? ['-l', 'JavaScript', '-e', CONSENT_JXA]
           : [
               '-NoProfile',
               '-NonInteractive',
               '-EncodedCommand',
               Buffer.from(CONSENT_PS_SCRIPT, 'utf16le').toString('base64'),
-            ],
-        {
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-          env: {
-            ...process.env,
-            MCPH_CONSENT_TITLE: 'mcph - approve connection',
-            MCPH_CONSENT_TEXT: text,
-          },
+            ]
+      child = spawn(cmdFile, cmdArgs, {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+        env: {
+          ...process.env,
+          MCPH_CONSENT_TITLE: 'mcph - approve connection',
+          MCPH_CONSENT_TEXT: text,
         },
-      )
+      })
     } catch {
       resolve('unavailable')
       return
@@ -291,7 +410,11 @@ export function showConsentDialog(
       out += d.toString('utf8')
     })
     child.on('error', () => finish('unavailable'))
-    child.on('close', () => {
+    child.on('close', (code) => {
+      if (linuxKind) {
+        finish(mapLinuxConsentExitCode(linuxKind, code))
+        return
+      }
       const answer = out.trim()
       finish(answer === 'approve' ? 'approve' : answer === 'deny' ? 'deny' : 'unavailable')
     })

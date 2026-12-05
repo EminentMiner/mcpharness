@@ -4,188 +4,22 @@
 
 import { execFile } from 'node:child_process'
 import * as dns from 'node:dns/promises'
-import { existsSync, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { HarnessError } from '../errors.ts'
+import { isBlockedIp, isLoopbackIp } from '../net/ip-guard.ts'
+import { firstExisting, foldPath } from '../platform.ts'
 import type { McphConfig } from '../types.ts'
+
+export { isBlockedIp, isLoopbackIp }
 
 /** Decides whether a loopback port is served by a process the agent started. */
 export type AgentOwnedPortCheck = (port: number) => Promise<boolean>
 
 export interface EgressOptions {
   readonly isAgentOwnedPort?: AgentOwnedPortCheck
-}
-
-/**
- * Checks if an IP address string is a loopback address.
- * Handles IPv4 127.0.0.0/8, IPv6 ::1 (including expanded 0:0:0:0:0:0:0:1),
- * and IPv4-mapped IPv6 ::ffff:127.x.x.x or ::ffff:7fxx:xxxx.
- */
-export function isLoopbackIp(ip: string): boolean {
-  let normalized = ip.trim().toLowerCase()
-  if (normalized.startsWith('[') && normalized.endsWith(']')) {
-    normalized = normalized.slice(1, -1)
-  }
-  if (normalized.includes('%')) {
-    normalized = normalized.split('%')[0] ?? normalized
-  }
-  const version = isIP(normalized)
-  if (version === 4) {
-    return normalized.startsWith('127.')
-  }
-  if (version === 6) {
-    const full = normalizeIpv6(normalized)
-    if (full === '0000:0000:0000:0000:0000:0000:0000:0001') {
-      return true
-    }
-    const unmapped = unmapIpv4(full)
-    if (unmapped?.startsWith('127.')) {
-      return true
-    }
-  }
-  return false
-}
-
-/**
- * Unmaps an IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d) IPv6 address to IPv4.
- * Expects any input form; returns null when the address is not one of those forms.
- */
-function unmapIpv4(ipv6: string): string | null {
-  const parts = normalizeIpv6(ipv6).split(':')
-  if (parts.length !== 8) return null
-  if (!parts.slice(0, 5).every((p) => p === '0000')) return null
-  if (parts[5] !== '0000' && parts[5] !== 'ffff') return null
-  const high = parseInt(parts[6] ?? '', 16)
-  const low = parseInt(parts[7] ?? '', 16)
-  if (Number.isNaN(high) || Number.isNaN(low)) return null
-  return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`
-}
-
-/**
- * Normalizes an IPv6 string to fully expanded 8-hextet 4-digit lowercase format.
- * A trailing dotted-quad IPv4 tail (e.g. ::ffff:1.2.3.4) is converted to two hextets first.
- * Returns '' for a dotted tail with invalid octets (callers treat unparseable input as blocked).
- */
-function normalizeIpv6(ip: string): string {
-  let clean = ip.toLowerCase()
-  if (clean.includes('%')) {
-    const split = clean.split('%')
-    clean = split[0] ?? clean
-  }
-  const v = isIP(clean)
-  if (v === 4) {
-    return clean
-  }
-  if (v !== 6) return clean
-
-  const lastColon = clean.lastIndexOf(':')
-  const tail = clean.slice(lastColon + 1)
-  if (tail.includes('.')) {
-    const octets = tail.split('.').map((o) => (/^\d{1,3}$/.test(o) ? Number(o) : -1))
-    if (octets.length !== 4 || octets.some((o) => o < 0 || o > 255)) return ''
-    const [a = 0, b = 0, c = 0, d = 0] = octets
-    clean = `${clean.slice(0, lastColon + 1)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`
-  }
-
-  const sides = clean.split('::')
-  const left = sides[0] ? sides[0].split(':') : []
-  const right = sides[1] ? sides[1].split(':') : []
-
-  let missing = 8 - (left.length + (sides.length > 1 ? right.length : 0))
-  if (sides.length === 1) {
-    missing = 0
-  }
-
-  const hextets: string[] = []
-  for (const h of left) {
-    hextets.push(h.padStart(4, '0'))
-  }
-  for (let i = 0; i < missing; i++) {
-    hextets.push('0000')
-  }
-  for (const h of right) {
-    hextets.push(h.padStart(4, '0'))
-  }
-
-  return hextets.join(':')
-}
-
-/**
- * Checks if an IP address is blocked according to security rules.
- * Normalizes brackets/zone-ids and checks IPv4 and IPv6 (including IPv4-mapped IPv6).
- */
-export function isBlockedIp(ip: string): boolean {
-  let clean = ip.trim()
-  if (clean.startsWith('[') && clean.endsWith(']')) {
-    clean = clean.slice(1, -1)
-  }
-  if (clean.includes('%')) {
-    const split = clean.split('%')
-    clean = split[0] ?? clean
-  }
-  clean = clean.toLowerCase()
-
-  const ipType = isIP(clean)
-  if (ipType === 0) return true
-
-  if (ipType === 4) {
-    return checkIpv4Blocked(clean)
-  }
-
-  if (ipType === 6) {
-    const unmapped = unmapIpv4(clean)
-    if (unmapped) {
-      return checkIpv4Blocked(unmapped)
-    }
-    return checkIpv6Blocked(clean)
-  }
-
-  return true
-}
-
-function checkIpv4Blocked(ip: string): boolean {
-  const parts = ip.split('.').map(Number)
-  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) {
-    return true
-  }
-  const a = parts[0] ?? 0
-  const b = parts[1] ?? 0
-
-  if (a === 127) return true
-
-  if (a === 0) return true
-
-  if (a === 10) return true
-  if (a === 172 && b >= 16 && b <= 31) return true
-  if (a === 192 && b === 168) return true
-
-  if (a === 169 && b === 254) return true
-
-  if (a === 100 && b >= 64 && b <= 127) return true
-
-  if (a >= 224 && a <= 239) return true
-
-  return false
-}
-
-function checkIpv6Blocked(ip: string): boolean {
-  const full = normalizeIpv6(ip)
-  if (full.split(':').length !== 8) return true
-
-  if (full === '0000:0000:0000:0000:0000:0000:0000:0000') return true
-
-  if (full === '0000:0000:0000:0000:0000:0000:0000:0001') return true
-
-  const h0 = parseInt(full.slice(0, 4), 16)
-  if ((h0 & 0xffc0) === 0xfe80) return true
-
-  if ((h0 & 0xfe00) === 0xfc00) return true
-
-  if ((h0 & 0xff00) === 0xff00) return true
-
-  return false
 }
 
 /**
@@ -238,14 +72,14 @@ export function ownedLoopbackPorts(
   listeners: readonly ListenerRow[],
   jobwrapExe: string,
 ): Set<number> {
-  const wrapper = jobwrapExe.toLowerCase()
+  const wrapper = foldPath(jobwrapExe)
   const children = new Map<number, number[]>()
   for (const p of procs) {
     const list = children.get(p.ppid) ?? []
     list.push(p.pid)
     children.set(p.ppid, list)
   }
-  const stack = procs.filter((p) => (p.exe ?? '').toLowerCase() === wrapper).map((p) => p.pid)
+  const stack = procs.filter((p) => foldPath(p.exe ?? '') === wrapper).map((p) => p.pid)
   const owned = new Set<number>()
   while (stack.length > 0) {
     const pid = stack.pop() as number
@@ -357,6 +191,25 @@ export function parseLsofListeners(stdout: string): ListenerRow[] {
   return out
 }
 
+/** Pure: Linux `ss -H -ltnp` listening TCP sockets into `{ port, pid }` listener rows. */
+export function parseSsListeners(stdout: string): ListenerRow[] {
+  const out: ListenerRow[] = []
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const parts = line.split(/\s+/)
+    const localCol = parts[3]
+    if (!localCol) continue
+    const port = Number(/:(\d+)$/.exec(localCol)?.[1])
+    if (!Number.isInteger(port) || port <= 0) continue
+    for (const m of line.matchAll(/\("[^"]+",pid=(\d+)/g)) {
+      const pid = Number(m[1])
+      if (pid > 0) out.push({ port, pid })
+    }
+  }
+  return out
+}
+
 async function runPosixProbe(file: string, args: readonly string[]): Promise<string> {
   try {
     const { stdout } = await execFileAsync(file, [...args], {
@@ -370,19 +223,28 @@ async function runPosixProbe(file: string, args: readonly string[]): Promise<str
 }
 
 function makePosixAgentOwnedPortChecker(jobwrapExe: string): AgentOwnedPortCheck {
-  const lsofBin = ['/usr/sbin/lsof', '/usr/bin/lsof'].find((p) => existsSync(p)) ?? '/usr/sbin/lsof'
+  const psBin = firstExisting(['/bin/ps', '/usr/bin/ps']) ?? '/bin/ps'
+  const ssBin =
+    process.platform === 'linux'
+      ? firstExisting(['/usr/bin/ss', '/sbin/ss', '/usr/sbin/ss', '/bin/ss'])
+      : undefined
+  const lsofBin = firstExisting(['/usr/sbin/lsof', '/usr/bin/lsof'])
   let cached: { readonly at: number; readonly ports: Set<number> } | undefined
   let inflight: Promise<void> | undefined
   const probe = async (): Promise<void> => {
     let ports = new Set<number>()
     try {
-      const [psOut, lsofOut] = await Promise.all([
-        runPosixProbe('/bin/ps', ['-axww', '-o', 'pid=,ppid=,command=']),
-        runPosixProbe(lsofBin, ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn']),
+      const [psOut, listenOut] = await Promise.all([
+        runPosixProbe(psBin, ['-axww', '-o', 'pid=,ppid=,command=']),
+        ssBin
+          ? runPosixProbe(ssBin, ['-H', '-ltnp'])
+          : lsofBin
+            ? runPosixProbe(lsofBin, ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'])
+            : Promise.resolve(''),
       ])
       ports = ownedLoopbackPorts(
         parsePsRows(psOut, jobwrapExe),
-        parseLsofListeners(lsofOut),
+        ssBin ? parseSsListeners(listenOut) : parseLsofListeners(listenOut),
         jobwrapExe,
       )
     } catch {

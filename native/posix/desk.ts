@@ -14,6 +14,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { DeskLinuxError, handleLinuxDesk } from './desk-linux.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -34,31 +35,11 @@ function fail(code, msg) { throw new Error(code + '|' + msg) }
 const INTERACTIVE = { AXButton: 1, AXCheckBox: 1, AXRadioButton: 1, AXTextField: 1, AXTextArea: 1,
   AXSecureTextField: 1, AXPopUpButton: 1, AXMenuButton: 1, AXLink: 1, AXComboBox: 1, AXSlider: 1,
   AXTab: 1, AXMenuItem: 1, AXIncrementor: 1, AXDisclosureTriangle: 1, AXSearchField: 1, AXCell: 1 }
-const KEYCODES = { enter: 36, return: 36, tab: 48, space: 49, backspace: 51, delete: 117,
-  escape: 53, esc: 53, left: 123, right: 124, down: 125, up: 126, home: 115, end: 119,
-  pageup: 116, pgup: 116, pagedown: 121, pgdn: 121, forwarddelete: 117, del: 117, f1: 122, f2: 120,
-  f3: 99, f4: 118, f5: 96, f6: 97, f7: 98, f8: 100, f9: 101, f10: 109, f11: 103, f12: 111 }
-const MODS = { cmd: 'command down', command: 'command down', meta: 'command down', win: 'command down',
-  super: 'command down', ctrl: 'control down', control: 'control down', alt: 'option down',
-  option: 'option down', opt: 'option down', shift: 'shift down' }
 function procFor(pid) {
   const se = Application('System Events')
   const ps = se.processes.whose({ unixId: pid })
   if (ps.length === 0) fail('WINDOW_NOT_FOUND', 'Process ' + pid + ' has no UI')
   return ps[0]
-}
-function typeUnicodeChar(ch) {
-  const down = $.CGEventCreateKeyboardEvent(null, 0, true)
-  const up = $.CGEventCreateKeyboardEvent(null, 0, false)
-  if (!down || !up) return false
-  const buf = Ref('S')
-  buf[0] = ch.charCodeAt(0)
-  $.CGEventKeyboardSetUnicodeString(down, 1, buf)
-  $.CGEventKeyboardSetUnicodeString(up, 1, buf)
-  $.CGEventPost(0, down)
-  $.CGEventPost(0, up)
-  delay(0.01)
-  return true
 }
 const ops = {
   state: function (req) {
@@ -127,81 +108,6 @@ const ops = {
     }
     return { redacted: req.rects.length }
   },
-  mouse: function (req) {
-    req.events.forEach(function (ev) {
-      const e = $.CGEventCreateMouseEvent(null, ev.type, { x: ev.x, y: ev.y }, ev.button || 0)
-      if (!e) fail('DESK_UNAVAILABLE', 'Failed to create mouse event')
-      if (ev.clicks) $.CGEventSetIntegerValueField(e, 1, ev.clicks)
-      $.CGEventPost(0, e)
-      delay(0.03)
-    })
-    return {}
-  },
-  scroll: function (req) {
-    let e = null
-    try {
-      if (typeof $.CGEventCreateScrollWheelEvent2 === 'function') {
-        e = $.CGEventCreateScrollWheelEvent2(null, 1, 2, req.dy, req.dx, 0)
-      }
-    } catch (err) { e = null }
-    if (!e) {
-      try {
-        e = $.CGEventCreateScrollWheelEvent(null, 1, 2, req.dy, req.dx)
-      } catch (err) { e = null }
-    }
-    if (!e) fail('DESK_UNAVAILABLE', 'macOS scroll event creation failed')
-    $.CGEventPost(0, e)
-    return {}
-  },
-  type: function (req) {
-    const se = Application('System Events')
-    const normalized = String(req.text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-    normalized.split('\n').forEach(function (part, i) {
-      if (i > 0) se.keyCode(36)
-      if (!part) return
-      if (/^[\x20-\x7e]+$/.test(part)) {
-        se.keystroke(part)
-        return
-      }
-      let asciiBuf = ''
-      const flushAscii = function () {
-        if (asciiBuf) { se.keystroke(asciiBuf); asciiBuf = '' }
-      }
-      for (let k = 0; k < part.length; k++) {
-        const ch = part[k]
-        const code = ch.charCodeAt(0)
-        if (code >= 0x20 && code <= 0x7e) {
-          asciiBuf += ch
-        } else {
-          flushAscii()
-          let typed = false
-          try { typed = typeUnicodeChar(ch) } catch (e) { typed = false }
-          if (!typed) { try { se.keystroke(ch) } catch (e) {} }
-        }
-      }
-      flushAscii()
-    })
-    return {}
-  },
-  hotkey: function (req) {
-    const se = Application('System Events')
-    const mods = []
-    let key = null
-    req.keys.forEach(function (k) {
-      const n = String(k).toLowerCase()
-      if (MODS[n]) { if (mods.indexOf(MODS[n]) < 0) mods.push(MODS[n]) } else key = n
-    })
-    if (key === null) fail('INVALID_ARGS', 'hotkey needs a non-modifier key')
-    const opts = mods.length > 0 ? { using: mods } : undefined
-    if (KEYCODES[key] !== undefined) {
-      if (opts) se.keyCode(KEYCODES[key], opts)
-      else se.keyCode(KEYCODES[key])
-    } else if (key.length === 1) {
-      if (opts) se.keystroke(key, opts)
-      else se.keystroke(key)
-    } else fail('INVALID_ARGS', 'Unknown key: ' + key)
-    return {}
-  },
   snapshot: function (req) {
     const p = procFor(req.pid)
     const wins = p.windows()
@@ -252,48 +158,6 @@ const ops = {
       }
     }
     return { windowIndex: wi, windowName: winName, elements: out, timedOut: timedOut }
-  },
-  axAction: function (req) {
-    const p = procFor(req.pid)
-    const wins = p.windows()
-    let w = null
-    if (req.windowName) {
-      for (let i = 0; i < wins.length; i++) {
-        try { if (String(wins[i].name() || '') === req.windowName) { w = wins[i]; break } } catch (e) {}
-      }
-    }
-    if (!w) w = wins[req.windowIndex] || null
-    let el = w
-    const path = Array.isArray(req.path) ? req.path : []
-    for (let i = 0; el && i < path.length; i++) {
-      try {
-        const kids = el.uiElements()
-        el = kids[path[i]] || null
-      } catch (e) { el = null }
-    }
-    let role = null
-    try { role = el ? el.role() : null } catch (e) {}
-    if (role !== req.role) fail('REF_STALE', 'Element is no longer available.')
-    if (req.name) {
-      let curName = ''
-      try { curName = String(el.name() || el.description() || el.value() || '') } catch (e) {}
-      if (curName && curName.slice(0, 100) !== req.name) {
-        fail('REF_STALE', 'Element identity changed since snapshot.')
-      }
-    }
-    if (req.action === 'set_value') {
-      try { el.value = req.value } catch (e) { fail('INVALID_ARGS', 'Element does not support set_value.') }
-    } else {
-      let done = false
-      const tryActs = ['AXPress', 'AXConfirm', 'AXShowMenu']
-      for (let i = 0; i < tryActs.length && !done; i++) {
-        try { el.actions[tryActs[i]].perform(); done = true } catch (e) {}
-      }
-      if (!done) fail('INVALID_ARGS', 'Element does not support ' + req.action + '.')
-    }
-    let state
-    try { state = String(el.value()) } catch (e) {}
-    return { state: state }
   },
 }
 function run(argv) {
@@ -403,12 +267,14 @@ const PROTECTED_OWNERS = new Set([
 
 /** Owner prompts, password managers and mcph's own admin page are never captured or driven. */
 export function isProtectedWindow(owner: string, title: string): boolean {
+  const adminPort = process.env.MCPH_ADMIN_PORT || '7802'
   return (
     PROTECTED_OWNERS.has(owner.toLowerCase()) ||
     /mcph.*admin/i.test(title) ||
     /mcp harness admin/i.test(title) ||
     /mcph - approve connection/i.test(title) ||
-    /(?:127\.0\.0\.1|localhost):7802/.test(title)
+    title.includes(`127.0.0.1:${adminPort}`) ||
+    title.includes(`localhost:${adminPort}`)
   )
 }
 
@@ -733,7 +599,6 @@ async function capture(p: Record<string, unknown>): Promise<Record<string, unkno
       format,
       mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
       imageBase64: b64,
-      data: b64,
       redactedCount: redactRects.length,
       uiaTimedOut,
       elements,
@@ -744,181 +609,6 @@ async function capture(p: Record<string, unknown>): Promise<Record<string, unkno
 }
 
 /** Validate ref/shotId lookup early (before hitting Accessibility) so stale refs always return REF_STALE. */
-function lookupShotMark(p: Record<string, unknown>, refKey = 'ref'): Mark | undefined {
-  const ref = typeof p[refKey] === 'string' ? (p[refKey] as string) : ''
-  if (!ref) return undefined
-  if (typeof p.shotId !== 'string' || !p.shotId) {
-    throw new DeskError('INVALID_ARGS', 'shotId required when using ref.')
-  }
-  const shot = shots.get(p.shotId)
-  if (!shot) throw new DeskError('REF_STALE', `Unknown or expired shot_id: ${p.shotId}`)
-  const m = shot.marks.get(ref)
-  if (!m) throw new DeskError('REF_STALE', `Unknown ref '${ref}' in shot ${p.shotId}`)
-  return m
-}
-
-/** Shot coordinates 0-1000 (or a ref's center) to global screen points. */
-function resolvePoint(
-  p: Record<string, unknown>,
-  st: State,
-  xKey = 'x',
-  yKey = 'y',
-  refKey = 'ref',
-): { x: number; y: number } {
-  const mark = lookupShotMark(p, refKey)
-  if (mark && typeof p[xKey] !== 'number') return { x: mark.cx, y: mark.cy }
-  const shot = typeof p.shotId === 'string' ? shots.get(p.shotId) : undefined
-  const nx = p[xKey]
-  const ny = p[yKey]
-  const area = shot
-    ? { x: shot.originX, y: shot.originY, width: shot.w, height: shot.h }
-    : union(st.screens)
-  if (typeof nx === 'number' && typeof ny === 'number' && nx >= 0 && ny >= 0) {
-    if (shot || (nx <= 1000 && ny <= 1000)) {
-      return { x: area.x + (nx * area.width) / 1000, y: area.y + (ny * area.height) / 1000 }
-    }
-    return { x: nx, y: ny }
-  }
-  return { x: area.x + area.width / 2, y: area.y + area.height / 2 }
-}
-
-async function guardedState(p: Record<string, unknown>): Promise<State> {
-  const st = await jxa<State>({ op: 'state' })
-  if (!st.trust.ax) throw new DeskError('DESK_UNAVAILABLE', AX_HINT)
-  const front = frontWindow(st)
-  const hasSensitiveOverlay = st.windows.some(
-    (w) => w.onscreen && w.width > 1 && w.height > 1 && isSensitiveModal(w),
-  )
-  if (
-    hasSensitiveOverlay ||
-    isProtectedWindow(st.frontOwner, st.frontTitle) ||
-    (front && isProtectedWindow(front.owner, front.title))
-  ) {
-    throw new DeskError('DESK_UNAVAILABLE', 'Input refused: a protected window is in front.')
-  }
-  if (
-    typeof p.expectedHwnd === 'string' &&
-    p.expectedHwnd &&
-    String(front?.id) !== p.expectedHwnd
-  ) {
-    throw new DeskError('FOCUS_STOLEN', 'Foreground window has changed.')
-  }
-  return st
-}
-
-const DOWN = { left: 1, right: 3 }
-const UP = { left: 2, right: 4 }
-
-async function input(p: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const action = String(p.action ?? '')
-  if (
-    action !== 'type' &&
-    action !== 'hotkey' &&
-    action !== 'scroll' &&
-    action !== 'move' &&
-    action !== 'click' &&
-    action !== 'right_click' &&
-    action !== 'double_click' &&
-    action !== 'drag'
-  ) {
-    throw new DeskError('INVALID_ARGS', `Unknown input action: ${action}`)
-  }
-  if (typeof p.ref === 'string' && p.ref) lookupShotMark(p, 'ref')
-  if (action === 'drag' && typeof p.toRef === 'string' && p.toRef) lookupShotMark(p, 'toRef')
-
-  const st = await guardedState(p)
-  if (action === 'type') {
-    await jxa({ op: 'type', text: typeof p.text === 'string' ? p.text : '' })
-    return { success: true, ok: true, action }
-  }
-  if (action === 'hotkey') {
-    const keys = Array.isArray(p.keys)
-      ? p.keys.map(String)
-      : String(p.keys ?? '')
-          .split(/[+-]/)
-          .filter(Boolean)
-    await jxa({ op: 'hotkey', keys })
-    return { success: true, ok: true, action }
-  }
-  if (action === 'scroll') {
-    const hasExplicitPoint =
-      (typeof p.x === 'number' && typeof p.y === 'number') ||
-      (typeof p.ref === 'string' && p.ref !== '')
-    let pt: { x: number; y: number } | undefined
-    if (hasExplicitPoint) {
-      pt = resolvePoint(p, st)
-      await jxa({ op: 'mouse', events: [{ type: 5, ...pt }] })
-    }
-    await jxa({
-      op: 'scroll',
-      dy: Math.round(Number(p.deltaY ?? 0) * 3),
-      dx: Math.round(Number(p.deltaX ?? 0) * 3),
-    })
-    return {
-      success: true,
-      ok: true,
-      action,
-      ...(pt ? { screenX: Math.round(pt.x), screenY: Math.round(pt.y) } : {}),
-    }
-  }
-  const pt = resolvePoint(p, st)
-  if (action === 'move') {
-    await jxa({ op: 'mouse', events: [{ type: 5, ...pt }] })
-  } else if (action === 'click' || action === 'right_click' || action === 'double_click') {
-    const side = action === 'right_click' ? 'right' : 'left'
-    const button = side === 'right' ? 1 : 0
-    const events: Record<string, unknown>[] = [{ type: 5, ...pt }]
-    for (let n = 1; n <= (action === 'double_click' ? 2 : 1); n++) {
-      events.push(
-        { type: DOWN[side], button, clicks: n, ...pt },
-        { type: UP[side], button, clicks: n, ...pt },
-      )
-    }
-    await jxa({ op: 'mouse', events })
-  } else if (action === 'drag') {
-    const to = resolvePoint(p, st, 'toX', 'toY', 'toRef')
-    const steps = 10
-    const events: Record<string, unknown>[] = [
-      { type: 5, ...pt },
-      { type: 1, ...pt },
-    ]
-    for (let i = 1; i <= steps; i++) {
-      events.push({
-        type: 6,
-        x: pt.x + ((to.x - pt.x) * i) / steps,
-        y: pt.y + ((to.y - pt.y) * i) / steps,
-      })
-    }
-    events.push({ type: 2, ...to })
-    await jxa({ op: 'mouse', events })
-  }
-  return { success: true, ok: true, action, screenX: Math.round(pt.x), screenY: Math.round(pt.y) }
-}
-
-async function uiaAction(p: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const action = String(p.action ?? '')
-  if (!['invoke', 'set_value', 'toggle'].includes(action)) {
-    throw new DeskError('INVALID_ARGS', `Unknown UIA action: ${action}`)
-  }
-  const shot = typeof p.shotId === 'string' ? shots.get(p.shotId) : undefined
-  if (!shot) throw new DeskError('REF_STALE', `Unknown or expired shot_id: ${String(p.shotId)}`)
-  const mark = shot.marks.get(String(p.ref ?? ''))
-  if (!mark) throw new DeskError('REF_STALE', `Unknown ref '${String(p.ref)}' in shot ${p.shotId}`)
-  await guardedState(p)
-  const res = await jxa<{ state?: string }>({
-    op: 'axAction',
-    action,
-    pid: shot.pid,
-    windowIndex: shot.windowIndex,
-    windowName: shot.windowName,
-    path: mark.path,
-    role: mark.role,
-    name: mark.name,
-    value: typeof p.value === 'string' ? p.value : '',
-  })
-  return { ok: true, action, ref: p.ref, actionResult: 'ok', state: res.state }
-}
-
 async function handle(op: string, p: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (op === 'ping') {
     return {
@@ -929,10 +619,13 @@ async function handle(op: string, p: Record<string, unknown>): Promise<Record<st
       time: new Date().toISOString(),
     }
   }
+  if (process.platform === 'linux') {
+    return await handleLinuxDesk(op, p)
+  }
   if (process.platform !== 'darwin') {
     throw new DeskError(
       'DESK_UNAVAILABLE',
-      'Desktop control is supported on Windows and macOS only.',
+      'Desktop control is supported on Windows, macOS, and Linux only.',
     )
   }
   if (op === 'monitors') {
@@ -967,8 +660,12 @@ async function handle(op: string, p: Record<string, unknown>): Promise<Record<st
     }
   }
   if (op === 'capture') return await capture(p)
-  if (op === 'input') return await input(p)
-  if (op === 'uia_action') return await uiaAction(p)
+  if (op === 'input' || op === 'uia_action') {
+    throw new DeskError(
+      'DESK_UNAVAILABLE',
+      'Desktop input is supported on Windows only; macOS/Linux desktop support is capture-only.',
+    )
+  }
   throw new DeskError('INVALID_ARGS', `Unknown operation: ${op}`)
 }
 
@@ -1017,7 +714,12 @@ if (import.meta.main) {
         try {
           writeFrame({ id: req.id ?? 0, ok: true, result: await handle(op, req.params ?? {}) })
         } catch (err) {
-          const e = err instanceof DeskError ? err : new DeskError('INTERNAL', String(err))
+          const e =
+            err instanceof DeskError
+              ? err
+              : err instanceof DeskLinuxError
+                ? new DeskError(err.code, err.message)
+                : new DeskError('INTERNAL', String(err))
           writeFrame({ id: req.id ?? 0, ok: false, error: { code: e.code, message: e.message } })
         }
       })

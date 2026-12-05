@@ -335,11 +335,21 @@ export class JobManager {
       if (job.spillFd !== null && job.spillBytes < MAX_SPILL_BYTES) {
         const buf = Buffer.from(text, 'utf8')
         const remaining = MAX_SPILL_BYTES - job.spillBytes
-        const toWrite = buf.length > remaining ? buf.subarray(0, remaining) : buf
-        try {
-          writeSync(job.spillFd, toWrite)
-          job.spillBytes += toWrite.length
-        } catch {}
+        let end = Math.min(buf.length, remaining)
+        if (end < buf.length && end > 0) {
+          let i = end - 1
+          while (i > 0 && end - i < 4 && ((buf[i] as number) & 0xc0) === 0x80) i--
+          const lead = buf[i] as number
+          const need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
+          if (need > end - i) end = i
+        }
+        const toWrite = buf.subarray(0, end)
+        if (toWrite.length > 0) {
+          try {
+            writeSync(job.spillFd, toWrite)
+            job.spillBytes += toWrite.length
+          } catch {}
+        }
       }
     }
 

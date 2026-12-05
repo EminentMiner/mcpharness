@@ -1,5 +1,5 @@
 /**
- * MCP Tool definition for executing shell commands and managing background jobs and staging.
+ * MCP Tool definition for executing shell commands and managing background jobs.
  */
 
 import { execFile } from 'node:child_process'
@@ -21,15 +21,8 @@ import { promisify } from 'node:util'
 import { HarnessError } from '../errors.ts'
 import { resolveInRoots } from '../fs/paths.ts'
 import type { JobManager, JobMetrics } from '../jobs/jobs.ts'
-import { defaultShell, type ShellKind } from '../jobs/shell.ts'
-import {
-  commitStage,
-  createStage,
-  discardStage,
-  getStageDiff,
-  type StageDiff,
-} from '../jobs/staging.ts'
-import { IS_WIN } from '../platform.ts'
+import { defaultShell, isBlockedCallerEnvKey, type ShellKind } from '../jobs/shell.ts'
+import { firstExisting, IS_MAC, IS_WIN } from '../platform.ts'
 import {
   captureWorkspaceSnapshot,
   diffSnapshots,
@@ -72,9 +65,10 @@ function readSpillPage(
   offset: number,
   maxBytes: number,
 ): { readonly text: string; readonly nextOffset: number; readonly totalBytes: number } {
+  const cappedBytes = Math.max(4, maxBytes)
   const totalBytes = statSync(path).size
   const start = Math.min(offset, totalBytes)
-  const want = Math.min(maxBytes, totalBytes - start)
+  const want = Math.min(cappedBytes, totalBytes - start)
   if (want === 0) return { text: '', nextOffset: start, totalBytes }
   const buf = Buffer.alloc(want)
   const fd = openSync(path, 'r')
@@ -96,13 +90,20 @@ function readSpillPage(
 }
 
 function formatConsequencesTrailer(metrics: JobMetrics | undefined, files: SnapshotDiff): string {
-  const fileDelta = `files: +${files.created.length} ~${files.modified.length} -${files.deleted.length}`
-  if (!metrics && process.platform !== 'win32') return `[consequences] ${fileDelta}`
+  const hasFileChanges =
+    files.created.length > 0 || files.modified.length > 0 || files.deleted.length > 0
+  const fileDelta =
+    files.truncated && !hasFileChanges
+      ? ''
+      : `files: +${files.created.length} ~${files.modified.length} -${files.deleted.length}`
+  if (!metrics && process.platform !== 'win32') {
+    return fileDelta ? `[consequences] ${fileDelta}` : ''
+  }
   const procs = metrics?.totalProcesses ?? 0
   const cpuMs = metrics ? Math.round(metrics.userMs + metrics.kernelMs) : 0
   const peakMb = metrics ? (metrics.peakJobMemBytes / (1024 * 1024)).toFixed(1) : '0.0'
   const ioWriteKb = metrics ? Math.round(metrics.writeBytes / 1024) : 0
-  return `[consequences] procs=${procs} · cpu=${cpuMs}ms · peak_mem=${peakMb}MB · io_w=${ioWriteKb}KB · files: +${files.created.length} ~${files.modified.length} -${files.deleted.length}`
+  return `[consequences] procs=${procs} · cpu=${cpuMs}ms · peak_mem=${peakMb}MB · io_w=${ioWriteKb}KB${fileDelta ? ` · ${fileDelta}` : ''}`
 }
 
 function parseShellArg(raw: unknown): ShellKind {
@@ -195,6 +196,25 @@ const POSIX_ELEVATE_JXA = `function run(argv) {
   })
 }`
 
+/** Pure: builds the Linux PolicyKit (pkexec) invocation for an elevated bash script. */
+export function buildLinuxElevateInvocation(
+  shPath: string,
+  pkexecPath = '/usr/bin/pkexec',
+  bashPath = '/bin/bash',
+): { readonly file: string; readonly args: readonly string[] } {
+  return {
+    file: pkexecPath,
+    args: [
+      bashPath,
+      '-c',
+      '"$1" "$2" 2>&1; printf "\\n__MCPH_EXIT=%d\\n" "$?"',
+      '_',
+      bashPath,
+      shPath,
+    ],
+  }
+}
+
 /**
  * One-line hint for a failed command whose failure is a known shell pitfall, not a real error.
  * Adapted from Chat On Steroids `exec-hints.ts` (MIT). Empty when nothing applies.
@@ -230,14 +250,14 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
     name: 'exec',
     title: 'Execute Shell Command',
     description: IS_WIN
-      ? 'Run shell commands (run), concurrent checks (checks), manage background jobs (poll, stdin, kill, list), or commit/discard staged edits. Default shell is PowerShell: inline code with nested quotes (python -c "...", node -e "...") gets mangled, so write a script file first (code_patch files) and run that.'
-      : 'Run shell commands (run), concurrent checks (checks), manage background jobs (poll, stdin, kill, list), or commit/discard staged edits. Default shell is bash (/bin/bash --noprofile --norc; note macOS ships GNU bash 3.2). For complex multiline scripts, write a script file first (code_patch files) and run that.',
+      ? 'Run shell commands (run), concurrent checks (checks), or manage background jobs (poll, stdin, kill, list). Default shell is PowerShell: inline code with nested quotes (python -c "...", node -e "...") gets mangled, so write a script file first (code_patch files) and run that.'
+      : `Run shell commands (run), concurrent checks (checks), or manage background jobs (poll, stdin, kill, list). Default shell is bash (/bin/bash --noprofile --norc${IS_MAC ? '; note macOS ships GNU bash 3.2' : ''}). For complex multiline scripts, write a script file first (code_patch files) and run that.`,
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['run', 'checks', 'poll', 'stdin', 'kill', 'list', 'commit_stage', 'discard_stage'],
+          enum: ['run', 'checks', 'poll', 'stdin', 'kill', 'list'],
           description: 'Operation to perform',
         },
         command: {
@@ -258,7 +278,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         shell: {
           type: 'string',
           enum: ['powershell', 'cmd', 'bash'],
-          description: 'Target shell (default powershell on Windows, bash on macOS)',
+          description: 'Target shell (default powershell on Windows, bash on macOS/Linux)',
         },
         cwd: {
           type: 'string',
@@ -290,7 +310,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         elevated: {
           type: 'boolean',
           description:
-            'Run command with administrator rights (Windows UAC prompt, macOS password prompt) after Plane B approval',
+            'Run command with administrator rights (Windows UAC prompt, macOS password prompt, Linux PolicyKit/pkexec prompt) after Plane B approval',
         },
         stdin: {
           type: 'string',
@@ -320,14 +340,6 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           maximum: 262144,
           description: 'Maximum UTF-8 bytes to return (default and ceiling 23 KB)',
         },
-        staged: {
-          type: 'boolean',
-          description: 'Run command in a transactional Level 3 stage worktree/copy',
-        },
-        stage_id: {
-          type: 'string',
-          description: 'Stage ID for commit_stage or discard_stage',
-        },
       },
       required: ['action'],
       additionalProperties: false,
@@ -343,19 +355,10 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
       const action = args.action
       if (
         typeof action !== 'string' ||
-        ![
-          'run',
-          'checks',
-          'poll',
-          'stdin',
-          'kill',
-          'list',
-          'commit_stage',
-          'discard_stage',
-        ].includes(action)
+        !['run', 'checks', 'poll', 'stdin', 'kill', 'list'].includes(action)
       ) {
         throw new HarnessError("Missing or invalid 'action' parameter", 'INVALID_ARGS', {
-          hint: "Action must be one of 'run', 'checks', 'poll', 'stdin', 'kill', 'list', 'commit_stage', 'discard_stage'.",
+          hint: "Action must be one of 'run', 'checks', 'poll', 'stdin', 'kill', 'list'.",
         })
       }
 
@@ -441,52 +444,6 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         }
       }
 
-      if (action === 'commit_stage') {
-        const stageId = args.stage_id
-        if (typeof stageId !== 'string' || stageId.trim() === '') {
-          throw new HarnessError(
-            "Missing or invalid 'stage_id' parameter for commit_stage",
-            'INVALID_ARGS',
-          )
-        }
-        const result = await commitStage(stageId, ctx.familyId)
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Stage ${result.stageId} successfully committed.\n\nCreated: ${result.diff.created.length}, Modified: ${result.diff.modified.length}, Deleted: ${result.diff.deleted.length}`,
-            },
-          ],
-          structuredContent: {
-            stageId: result.stageId,
-            diff: result.diff,
-          },
-        }
-      }
-
-      if (action === 'discard_stage') {
-        const stageId = args.stage_id
-        if (typeof stageId !== 'string' || stageId.trim() === '') {
-          throw new HarnessError(
-            "Missing or invalid 'stage_id' parameter for discard_stage",
-            'INVALID_ARGS',
-          )
-        }
-        discardStage(stageId, ctx.familyId)
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Stage ${stageId} successfully discarded.`,
-            },
-          ],
-          structuredContent: {
-            stageId,
-            discarded: true,
-          },
-        }
-      }
-
       if (action === 'run') {
         const command = args.command
         if (typeof command !== 'string' || command.trim() === '') {
@@ -507,7 +464,6 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         const maxBytes = clampPageBytes(
           parseOptionalNumber(args.max_bytes, 'max_bytes', 1, 262144, true),
         )
-        const staged = args.staged === true && !isDaemon
 
         const env: Record<string, string> = {}
         if (args.env !== undefined) {
@@ -515,20 +471,25 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
             throw new HarnessError("'env' must be a KEY=VALUE string", 'INVALID_ARGS')
           }
           for (const line of args.env.split(/\r?\n/)) {
-            const trimmed = line.trim()
-            if (!trimmed || trimmed.startsWith('#')) continue
-            const idx = trimmed.indexOf('=')
+            const trimmedStart = line.trimStart()
+            if (!trimmedStart.trim() || trimmedStart.startsWith('#')) continue
+            const idx = line.indexOf('=')
             if (idx <= 0) {
               throw new HarnessError(
-                `Invalid environment override line: ${trimmed}`,
+                `Invalid environment override line: ${line.trim()}`,
                 'INVALID_ARGS',
                 { hint: 'Environment overrides must be KEY=VALUE lines.' },
               )
             }
-            const k = trimmed.slice(0, idx).trim()
-            const v = trimmed.slice(idx + 1)
+            const k = line.slice(0, idx).trim()
+            const v = line.slice(idx + 1)
             if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(k)) {
               throw new HarnessError(`Invalid environment key: ${k}`, 'INVALID_ARGS')
+            }
+            if (isBlockedCallerEnvKey(k)) {
+              throw new HarnessError(`Blocked environment variable key: ${k}`, 'INVALID_ARGS', {
+                hint: 'Loader and shell hook variables (NODE_OPTIONS, LD_PRELOAD, BASH_ENV, etc.) are not allowed.',
+              })
             }
             if (k.includes('\0') || v.includes('\0')) {
               throw new HarnessError(
@@ -551,10 +512,20 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         }
 
         if (args.elevated === true && process.platform !== 'win32') {
-          if (process.platform !== 'darwin') {
+          const isMac = process.platform === 'darwin'
+          const isLinux = process.platform === 'linux'
+          if (!isMac && !isLinux) {
             throw new HarnessError(
-              'Elevated command prompts are supported on Windows and macOS only.',
+              'Elevated command prompts are supported on Windows, macOS, and Linux only.',
               'INVALID_ARGS',
+            )
+          }
+          const pkexecPath = isLinux ? firstExisting(['/usr/bin/pkexec', '/bin/pkexec']) : undefined
+          if (isLinux && !pkexecPath) {
+            throw new HarnessError(
+              'Elevated command execution on Linux requires PolicyKit (pkexec).',
+              'DESK_UNAVAILABLE',
+              { hint: 'Install polkit / pkexec, or run without elevated=true.' },
             )
           }
           const spillDir = join(config.dataDir, 'spill')
@@ -576,11 +547,17 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
             closeSync(fd)
           }
           try {
-            const { stdout } = await execFileAsync(
-              '/usr/bin/osascript',
-              ['-l', 'JavaScript', '-e', POSIX_ELEVATE_JXA, shPath],
-              { timeout: (timeoutS ?? 120) * 1000, maxBuffer: 16 * 1024 * 1024 },
-            )
+            const bashPath = firstExisting(['/bin/bash', '/usr/bin/bash']) ?? '/bin/bash'
+            const inv = isLinux
+              ? buildLinuxElevateInvocation(shPath, pkexecPath, bashPath)
+              : {
+                  file: '/usr/bin/osascript',
+                  args: ['-l', 'JavaScript', '-e', POSIX_ELEVATE_JXA, shPath] as readonly string[],
+                }
+            const { stdout } = await execFileAsync(inv.file, [...inv.args], {
+              timeout: (timeoutS ?? 120) * 1000,
+              maxBuffer: 16 * 1024 * 1024,
+            })
             const m = /\n?__MCPH_EXIT=(\d+)\s*$/.exec(stdout)
             const exitCode = m ? Number(m[1]) : 0
             const rawOutput = m ? stdout.slice(0, m.index) : stdout
@@ -603,7 +580,11 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
             throw new HarnessError(
               `Elevated command was not run: ${err instanceof Error ? err.message : String(err)}`,
               'APPROVAL_DENIED',
-              { hint: 'The owner cancelled or failed the macOS administrator password prompt.' },
+              {
+                hint: isLinux
+                  ? 'The owner cancelled or failed the Linux PolicyKit (pkexec) authentication prompt, or no polkit agent is active.'
+                  : 'The owner cancelled or failed the macOS administrator password prompt.',
+              },
             )
           } finally {
             try {
@@ -668,24 +649,14 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           }
         }
 
-        let stageHandle: ReturnType<typeof createStage> | undefined
-        let targetJobCwd = realCwd
-
-        if (staged) {
-          stageHandle = createStage(realCwd, config.dataDir, ctx.familyId)
-          targetJobCwd = stageHandle.stagePath
-        }
-
-        const preSnapshot = !staged
-          ? captureWorkspaceSnapshot(realCwd, { excludeRoots: [config.dataDir] })
-          : undefined
+        const preSnapshot = captureWorkspaceSnapshot(realCwd, { excludeRoots: [config.dataDir] })
 
         const jobView = jobs.startJob({
           sessionId: ctx.sessionId,
           familyId: ctx.familyId,
           shell,
           command,
-          cwd: targetJobCwd,
+          cwd: realCwd,
           stdin,
           keepStdin: args.keep_stdin === true || isDaemon,
           env,
@@ -707,17 +678,13 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           pollResult.spillPath,
         )
 
-        let stageDiff: StageDiff | undefined
-        if (stageHandle && settledView.status !== 'running') {
-          stageDiff = getStageDiff(stageHandle.stageId, ctx.familyId)
-        }
-
         let consequencesTrailer = ''
         let snapshotDiff: SnapshotDiff | undefined
-        if (preSnapshot && settledView.status !== 'running') {
+        if (settledView.status !== 'running') {
           const postSnapshot = captureWorkspaceSnapshot(realCwd, { excludeRoots: [config.dataDir] })
           snapshotDiff = diffSnapshots(preSnapshot, postSnapshot)
-          consequencesTrailer = `\n\n${formatConsequencesTrailer(pollResult.metrics, snapshotDiff)}`
+          const trailer = formatConsequencesTrailer(pollResult.metrics, snapshotDiff)
+          if (trailer) consequencesTrailer = `\n\n${trailer}`
         }
 
         const statusHeader =
@@ -729,17 +696,12 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           settledView.status === 'running'
             ? ''
             : failureHint(shell, command, pollResult.text, settledView.exitCode)
-        const stageInfoText = stageHandle
-          ? settledView.status === 'running'
-            ? `\n\nStaged execution active with stageId: ${stageHandle.stageId}`
-            : `\n\nStaged execution completed (stageId: ${stageHandle.stageId}). Diff - Created: ${stageDiff?.created.length ?? 0}, Modified: ${stageDiff?.modified.length ?? 0}, Deleted: ${stageDiff?.deleted.length ?? 0}`
-          : ''
 
         return {
           content: [
             {
               type: 'text',
-              text: `${statusHeader}${stageInfoText}\n\n${shownText}${consequencesTrailer}`,
+              text: `${statusHeader}\n\n${shownText}${hint ? `\n\n${hint}` : ''}${consequencesTrailer}`,
             },
           ],
           structuredContent: {
@@ -747,6 +709,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
             text: shownText,
             nextOffset: pollResult.nextOffset,
             lossy: pollResult.lossy,
+            ...(hint ? { hint } : {}),
             ...(pollResult.spillPath ? { spillPath: pollResult.spillPath } : {}),
             ...(pollResult.metrics ? { metrics: pollResult.metrics } : {}),
             ...(snapshotDiff
@@ -756,13 +719,6 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
                     ['created', 'modified', 'deleted'],
                     4096,
                   ).payload,
-                }
-              : {}),
-            ...(stageHandle ? { stageId: stageHandle.stageId } : {}),
-            ...(stageDiff
-              ? {
-                  stageDiff: fitToBudget({ ...stageDiff }, ['created', 'modified', 'deleted'], 4096)
-                    .payload,
                 }
               : {}),
           },

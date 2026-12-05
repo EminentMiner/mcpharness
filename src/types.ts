@@ -33,6 +33,7 @@ export interface McphConfig {
   readonly tailscaleHostname?: string
   readonly skillDirs?: readonly string[]
   readonly holdMs: number
+  readonly approvalTimeoutMs?: number
   readonly enableCodeMode: boolean
 }
 

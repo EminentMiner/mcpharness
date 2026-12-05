@@ -9,6 +9,12 @@ import { join, sep } from 'node:path'
 
 export const IS_WIN = process.platform === 'win32'
 export const IS_MAC = process.platform === 'darwin'
+export const IS_LINUX = process.platform === 'linux'
+
+/** Returns the first candidate path that exists on disk. */
+export function firstExisting(candidates: readonly string[]): string | undefined {
+  return candidates.find((c) => existsSync(c))
+}
 
 /** OS name for the model's host info line. */
 export function osLabel(): string {
@@ -30,7 +36,7 @@ function toolCandidates(name: 'git' | 'rg'): string[] {
       ? ['C:\\Program Files\\Git\\cmd\\git.exe', 'C:\\Program Files\\Git\\bin\\git.exe']
       : []
   }
-  return ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'].map((d) => join(d, name))
+  return ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'].map((d) => join(d, name))
 }
 
 function macHasDeveloperTools(): boolean {
@@ -49,11 +55,13 @@ export function trustedGitPath(): string | undefined {
   )
 }
 
-/** Default ripgrep: `<LOCALAPPDATA>\mcpharness\bin\rg.exe` on Windows, else a system rg. */
+/** Default ripgrep: dataDir-style `<LOCALAPPDATA>\mcph\bin\rg.exe` on Windows, else a system rg. */
 export function defaultRgPath(): string {
-  if (IS_WIN) return join(process.env.LOCALAPPDATA ?? '', 'mcpharness', 'bin', 'rg.exe')
-  const own = join(homedir(), '.mcpharness', 'bin', 'rg')
-  return [own, ...toolCandidates('rg')].find((c) => existsSync(c)) ?? own
+  if (IS_WIN) return join(process.env.LOCALAPPDATA ?? '', 'mcph', 'bin', 'rg.exe')
+  return (
+    [join(homedir(), '.mcph', 'bin', 'rg'), ...toolCandidates('rg')].find((c) => existsSync(c)) ??
+    join(homedir(), '.mcph', 'bin', 'rg')
+  )
 }
 
 /** Minimal environment for trusted helper binaries (git, rg). */
@@ -78,8 +86,8 @@ export function cleanToolEnv(pathForWindows = ''): Record<string, string> {
 }
 
 /** Case folding for path comparison: Windows and default macOS volumes ignore case, Linux does not. */
-export function foldPath(p: string): string {
-  return process.platform === 'linux' ? p : p.toLowerCase()
+export function foldPath(p: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === 'linux' ? p : p.toLowerCase()
 }
 
 /** True when `path` is `root` or below it (both already absolute and normalized). */

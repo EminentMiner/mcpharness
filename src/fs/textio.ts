@@ -168,7 +168,7 @@ export async function atomicWriteFile(filePath: string, bytes: Uint8Array): Prom
   try {
     let fd: number
     try {
-      fd = openSync(tmpPath, 'wx', IS_WIN ? 0o600 : 0o666)
+      fd = openSync(tmpPath, 'wx', 0o600)
     } catch (err: unknown) {
       throw new HarnessError(`Failed to open temp file for writing: ${tmpPath}`, 'FS_BUSY', {
         cause: err,

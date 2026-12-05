@@ -807,6 +807,7 @@ export class OAuthService {
         validUris = []
       }
 
+      // A CIMD loopback callback can register the path before the client picks its listening port.
       const loopbackCallback =
         isCimdClientId(clientId) &&
         !this.config.staticClients.some((client) => client.clientId === clientId) &&
@@ -891,6 +892,7 @@ export class OAuthService {
       try {
         const body = await parseBody(req)
         const grantType = typeof body['grant_type'] === 'string' ? body['grant_type'] : ''
+
         if (body.client_assertion !== undefined || body.client_assertion_type !== undefined) {
           res.writeHead(401, NO_STORE_JSON)
           res.end(JSON.stringify({ error: 'invalid_client' }))

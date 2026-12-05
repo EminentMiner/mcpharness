@@ -18,6 +18,28 @@ export function validateGitRev(rev: string): string {
 export const WIN_GIT_PATH =
   'C:\\Program Files\\Git\\cmd;C:\\Program Files\\Git\\bin;C:\\Windows\\System32'
 
+export const HARDENED_GIT_ARGS = [
+  '--no-pager',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  `core.hooksPath=${NULL_DEVICE}`,
+  '-c',
+  'diff.external=',
+  '-c',
+  'core.pager=cat',
+] as const
+
+export function cleanGitEnv(): Record<string, string | undefined> {
+  return {
+    ...cleanToolEnv(WIN_GIT_PATH),
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '',
+    GIT_CONFIG_SYSTEM: '',
+  }
+}
+
 function resolveGitPath(): string {
   const found = trustedGitPath()
   if (found) return found
@@ -33,31 +55,14 @@ async function runGit(
   signal?: AbortSignal,
 ): Promise<string> {
   const gitExe = resolveGitPath()
-  const baseArgs = [
-    '--no-pager',
-    '-c',
-    'core.fsmonitor=false',
-    '-c',
-    `core.hooksPath=${NULL_DEVICE}`,
-    '-c',
-    'diff.external=',
-    '-c',
-    'core.pager=cat',
-    subcmd,
-  ]
+  const baseArgs = [...HARDENED_GIT_ARGS, subcmd]
 
   const isDiffFamily = subcmd === 'diff' || subcmd === 'show' || subcmd === 'log'
   const fullArgs = isDiffFamily
     ? [...baseArgs, '--no-ext-diff', '--no-textconv', ...args]
     : [...baseArgs, ...args]
 
-  const cleanEnv = {
-    ...cleanToolEnv(WIN_GIT_PATH),
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '',
-    GIT_CONFIG_SYSTEM: '',
-  }
+  const cleanEnv = cleanGitEnv()
 
   return new Promise((resolve, reject) => {
     let cp: ChildProcess | undefined

@@ -5,7 +5,6 @@
 import { randomUUID } from 'node:crypto'
 import type { HarnessDb } from '../db/db.ts'
 import { formatHarnessError, HarnessError } from '../errors.ts'
-import { parsePatch } from '../fs/patch-parse.ts'
 import { resolveInRoots } from '../fs/paths.ts'
 import { computeFileVersion } from '../fs/version.ts'
 import { sendApprovalToast } from '../http/toast.ts'
@@ -15,6 +14,7 @@ import {
   classifyRisk,
   type PolicyClassification,
 } from '../policy/reckless.ts'
+import { extractToolTargetPaths } from '../policy/targets.ts'
 import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 
 /** Browser actions that only navigate or observe; everything else is input and is locked in Plan Mode. */
@@ -49,6 +49,7 @@ export interface PolicyGateOptions {
   readonly config: McphConfig
   readonly adminBaseUrl?: string
   readonly approvalTimeoutMs?: number
+  readonly isOwnerPresent?: () => boolean
   readonly onToast?: (opts: {
     readonly summary: string
     readonly toolName: string
@@ -65,6 +66,7 @@ export class PolicyGate {
   private readonly config: McphConfig
   private readonly adminBaseUrl: string
   private readonly approvalTimeoutMs: number
+  private readonly isOwnerPresent?: () => boolean
   private readonly onToast?: PolicyGateOptions['onToast']
   private readonly listeners = new Set<ApprovalListener>()
   private readonly waiters = new Map<string, (decision: 'approved' | 'denied') => void>()
@@ -73,8 +75,14 @@ export class PolicyGate {
     this.db = options.db
     this.config = options.config
     this.adminBaseUrl = options.adminBaseUrl ?? `http://127.0.0.1:${options.config.adminPort}`
-    this.approvalTimeoutMs = options.approvalTimeoutMs ?? 20_000
+    this.approvalTimeoutMs = options.approvalTimeoutMs ?? options.config.approvalTimeoutMs ?? 60_000
+    this.isOwnerPresent = options.isOwnerPresent
     this.onToast = options.onToast
+  }
+
+  /** True when at least one SSE/listener client is actively watching approvals. */
+  hasApprovalListeners(): boolean {
+    return this.listeners.size > 0
   }
 
   /**
@@ -167,7 +175,7 @@ export class PolicyGate {
           String(rawArgs.until) !== '') ||
         (tool.name === 'host' &&
           (rawArgs.action === 'clipboard_write' || rawArgs.action === 'open_path')) ||
-        (tool.name === 'exec' && (rawArgs.action === 'commit_stage' || rawArgs.elevated === true))
+        (tool.name === 'exec' && rawArgs.elevated === true)
       if (locked) {
         throw new HarnessError(
           'Session is in Plan Mode (editing tools are locked). Complete read-only investigation and call workflow(action="exit_plan_mode", plan=...) first.',
@@ -179,48 +187,8 @@ export class PolicyGate {
       }
     }
 
-    const targetPathsSet = new Set<string>()
-
-    const pathKeys = ['path', 'file', 'files', 'versions', 'ops', 'writes', 'cwd']
-    for (const key of pathKeys) {
-      const val = rawArgs[key]
-      if (typeof val === 'string') {
-        targetPathsSet.add(val)
-      } else if (Array.isArray(val)) {
-        for (const item of val) {
-          if (typeof item === 'string') {
-            targetPathsSet.add(item)
-          } else if (
-            item &&
-            typeof item === 'object' &&
-            'path' in item &&
-            typeof (item as { path?: unknown }).path === 'string'
-          ) {
-            targetPathsSet.add((item as { path: string }).path)
-          }
-        }
-      }
-    }
-    if (typeof rawArgs.target === 'string' && !/^https?:\/\//i.test(rawArgs.target.trim())) {
-      targetPathsSet.add(rawArgs.target)
-    }
-
-    if (tool.name === 'code_patch' && typeof rawArgs.patch === 'string') {
-      try {
-        const parsed = parsePatch(rawArgs.patch)
-        for (const hunk of parsed) {
-          if (hunk.path) {
-            targetPathsSet.add(hunk.path)
-          }
-          if (hunk.kind === 'update' && hunk.moveTo) {
-            targetPathsSet.add(hunk.moveTo)
-          }
-        }
-      } catch {}
-    }
-
     const resolvedTargetPaths: string[] = []
-    for (const p of targetPathsSet) {
+    for (const p of extractToolTargetPaths(tool.name, rawArgs)) {
       try {
         const abs = resolveInRoots(p, ctx.cwd, this.config.roots, false)
         resolvedTargetPaths.push(abs)
@@ -350,6 +318,32 @@ export class PolicyGate {
           try {
             listener(event)
           } catch {}
+        }
+
+        if (this.isOwnerPresent && !this.isOwnerPresent()) {
+          this.db.tx(() => {
+            this.db
+              .prepare('UPDATE approvals SET status = ? WHERE approval_id = ?')
+              .run('expired', approvalId)
+            this.db
+              .prepare(
+                'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              )
+              .run(
+                Date.now(),
+                ctx.sessionId,
+                'system',
+                'approval:unattended',
+                tool.name,
+                'error',
+                JSON.stringify({ approvalId }),
+              )
+          })
+          throw new HarnessError(
+            `Approval required (${decision.tier}: ${decision.reason}), but no owner admin dashboard session is currently open. Open the mcph admin dashboard (npm run admin-link) and retry, or rephrase to a safer equivalent.`,
+            'APPROVAL_REQUIRED',
+            { data: { approvalId, unattended: true } },
+          )
         }
 
         const approvalResultPromise = new Promise<'approved' | 'denied'>((resolvePromise) => {
@@ -489,9 +483,9 @@ export class PolicyGate {
       const endedAt = Date.now()
       this.db.tx(() => {
         const updateCall = this.db.prepare(
-          'UPDATE calls SET outcome = ?, result_json = ?, ended_at = ? WHERE call_id = ?',
+          'UPDATE calls SET outcome = ?, result_json = NULL, ended_at = ? WHERE call_id = ?',
         )
-        updateCall.run('ok', JSON.stringify(res), endedAt, ctx.callId)
+        updateCall.run('ok', endedAt, ctx.callId)
 
         const auditStmt = this.db.prepare(
           'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',

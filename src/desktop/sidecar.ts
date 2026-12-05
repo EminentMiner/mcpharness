@@ -14,6 +14,7 @@ export interface DesktopSidecarOptions {
   readonly dataDir: string
   readonly requestTimeoutMs?: number
   readonly nativeDir?: string
+  readonly adminPort?: number
 }
 
 export interface DesktopWindowInfo {
@@ -71,6 +72,7 @@ export interface DesktopInputParams {
   readonly deltaX?: number
   readonly deltaY?: number
   readonly expectedHwnd?: string
+  readonly dryRun?: boolean
 }
 
 export interface DesktopUiaActionParams {
@@ -172,6 +174,7 @@ export class DesktopSidecar {
   private dataDir: string
   private requestTimeoutMs: number
   private nativeDir: string
+  private adminPort?: number
   private exePathCache?: string
   private child?: ChildProcess
   private nextId = 1
@@ -184,6 +187,7 @@ export class DesktopSidecar {
     this.dataDir = options.dataDir
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000
     this.nativeDir = options.nativeDir ?? resolve(import.meta.dirname, '../../native/desk')
+    this.adminPort = options.adminPort
   }
 
   getExePath(): string {
@@ -244,6 +248,9 @@ export class DesktopSidecar {
     const child = spawn(exe, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(this.adminPort
+        ? { env: { ...process.env, MCPH_ADMIN_PORT: String(this.adminPort) } }
+        : {}),
     })
 
     this.child = child
@@ -341,8 +348,9 @@ export class DesktopSidecar {
   private request(
     op: string,
     params: Record<string, unknown> = {},
+    allowWhileDisposing = false,
   ): Promise<Record<string, unknown>> {
-    if (this.disposed) {
+    if (this.disposed && !allowWhileDisposing) {
       return Promise.reject(
         new HarnessError('DesktopSidecar is disposed', 'DESK_UNAVAILABLE', {
           hint: 'Create a new DesktopSidecar instance before issuing desktop commands.',
@@ -461,9 +469,14 @@ export class DesktopSidecar {
     }
   }
 
-  async input(
-    params: DesktopInputParams,
-  ): Promise<{ ok: boolean; action: string; screenX?: number; screenY?: number }> {
+  async input(params: DesktopInputParams): Promise<{
+    ok: boolean
+    action: string
+    screenX?: number
+    screenY?: number
+    dryRun?: boolean
+    vks?: number[]
+  }> {
     const res = await this.request('input', {
       action: params.action,
       shotId: params.shotId,
@@ -477,12 +490,17 @@ export class DesktopSidecar {
       deltaX: params.deltaX,
       deltaY: params.deltaY,
       expectedHwnd: params.expectedHwnd,
+      dryRun: params.dryRun,
     })
     return {
       ok: res.ok === true,
       action: typeof res.action === 'string' ? res.action : params.action,
       screenX: typeof res.screenX === 'number' ? res.screenX : undefined,
       screenY: typeof res.screenY === 'number' ? res.screenY : undefined,
+      dryRun: res.dryRun === true ? true : undefined,
+      vks: Array.isArray(res.vks)
+        ? res.vks.filter((v): v is number => typeof v === 'number')
+        : undefined,
     }
   }
 
@@ -509,15 +527,33 @@ export class DesktopSidecar {
     this.disposed = true
 
     if (this.child && !this.child.killed && this.child.exitCode === null) {
+      const child = this.child
+      let quitTimer: NodeJS.Timeout | undefined
       try {
         await Promise.race([
-          this.request('quit'),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('quit timeout')), 1000)),
+          this.request('quit', {}, true),
+          new Promise((_, rej) => {
+            quitTimer = setTimeout(() => rej(new Error('quit timeout')), 1000)
+          }),
         ])
-      } catch {}
-      try {
-        this.child.kill('SIGTERM')
-      } catch {}
+      } catch {
+      } finally {
+        if (quitTimer) clearTimeout(quitTimer)
+      }
+      if (child.exitCode === null && !child.killed) {
+        try {
+          child.kill('SIGTERM')
+        } catch {}
+      }
+      if (child.exitCode === null) {
+        await new Promise<void>((resolveExit) => {
+          const t = setTimeout(() => resolveExit(), 300)
+          child.once('exit', () => {
+            clearTimeout(t)
+            resolveExit()
+          })
+        })
+      }
     }
 
     const cancelErr = new HarnessError('DesktopSidecar disposed', 'CALL_CANCELLED')

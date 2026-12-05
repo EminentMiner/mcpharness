@@ -10,7 +10,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { lstatSync, realpathSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { constants } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 
@@ -165,11 +165,41 @@ function jobMode(args: readonly string[]): void {
     process.exit(2)
   }
   const child = spawn(exe, rest, { stdio: 'inherit', detached: true })
+  /** On Linux, walk /proc so even descendants that called setsid()/setpgid() are terminated. */
+  const collectLinuxDescendants = (rootPid: number): number[] => {
+    const seen = new Set<number>()
+    const queue = [rootPid]
+    while (queue.length > 0) {
+      const pid = queue.shift() as number
+      try {
+        for (const tid of readdirSync(`/proc/${pid}/task`)) {
+          try {
+            const raw = readFileSync(`/proc/${pid}/task/${tid}/children`, 'utf8').trim()
+            if (!raw) continue
+            for (const tok of raw.split(/\s+/)) {
+              const c = Number(tok)
+              if (Number.isInteger(c) && c > 0 && !seen.has(c)) {
+                seen.add(c)
+                queue.push(c)
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+    return [...seen]
+  }
   const killTree = (): void => {
     if (child.pid === undefined) return
+    const extraPids = process.platform === 'linux' ? collectLinuxDescendants(child.pid) : []
     try {
       process.kill(-child.pid, 'SIGKILL')
     } catch {}
+    for (const pid of extraPids) {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {}
+    }
   }
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
     process.on(sig, () => {
@@ -183,7 +213,7 @@ function jobMode(args: readonly string[]): void {
       killTree()
       process.exit(1)
     }
-  }, 1000).unref()
+  }, 250).unref()
   child.on('error', (err) => {
     process.stderr.write(`spawn failed: ${err.message}\n`)
     process.exit(127)

@@ -7,6 +7,7 @@
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { HarnessDb } from '../db/db.ts'
+import { foldPath } from '../platform.ts'
 import type { ToolResult } from '../types.ts'
 import { redactProcessCommand } from './host.ts'
 
@@ -174,7 +175,7 @@ function resultText(result: ToolResult): string {
 function relPath(p: string, ws: string): string {
   const norm = p.replace(/\\/g, '/')
   const base = ws.replace(/\\/g, '/').replace(/\/+$/, '')
-  return base && norm.toLowerCase().startsWith(`${base.toLowerCase()}/`)
+  return base && foldPath(norm).startsWith(`${foldPath(base)}/`)
     ? norm.slice(base.length + 1)
     : norm
 }

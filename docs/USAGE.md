@@ -22,15 +22,13 @@ Keep the dashboard open for requests that could modify files, launch jobs, drive
 
 `exec` runs PowerShell commands by default. An assistant can run checks concurrently, start a development server, read later output from a background job, and stop jobs it started. Long output can be read in pages when you need more context. It can also send input to a command started with its input stream open.
 
-For commands likely to rewrite project files, ask for a staged run. This gives you a diff you can review before asking the assistant to apply or discard the changes. Git worktrees are available for staging in a Git project.
-
 > Run the project’s lint and typecheck commands. Give me the result of each check and show the first useful error for any failure.
 
 ## Browser and desktop
 
 Use the **browser** tool for websites, including local development pages. It opens Chrome in a dedicated profile. Your assistant can navigate tabs, inspect page elements, click or type, resize the viewport, take screenshots, and read console errors and failed requests.
 
-Use **look** for Windows screenshots, a list of open windows, and available accessibility controls. Use **desktop** when the task calls for input in a Windows app. It supports mouse, keyboard, scrolling, and interaction with Windows accessibility controls where the app exposes them. Some controls or screens may be unavailable because of Windows access restrictions.
+Use **look** for screenshots and a list of open windows on Windows, macOS, and Linux, plus Windows accessibility controls. Use **desktop** when the task calls for input in a Windows app (interactive `desktop` input is Windows-only). It supports mouse, keyboard, scrolling, and interaction with Windows accessibility controls where the app exposes them. Some controls or screens may be unavailable because of Windows access restrictions.
 
 > Open my local app when it’s ready. Check the homepage at desktop and mobile widths, capture both views, and tell me whether the console reports errors.
 
@@ -42,7 +40,7 @@ Use **look** for Windows screenshots, a list of open windows, and available acce
 
 ## Planning and reusable instructions
 
-`workflow` supports Plan Mode, a saved plan and list of steps, and finding or loading reusable skills. Plan Mode blocks patching, desktop input, and committing staged shell changes. Regular shell commands still go through tool policy. For a review that should only inspect files, make that limit explicit in your request. Ask to see the plan before leaving Plan Mode and approving work.
+`workflow` supports Plan Mode, a saved plan and list of steps, and finding or loading reusable skills. Plan Mode blocks patching and desktop input. Regular shell commands still go through tool policy. For a review that should only inspect files, make that limit explicit in your request. Ask to see the plan before leaving Plan Mode and approving work.
 
 mcpharness can load workspace instructions and discover `SKILL.md` files. Set up `skillDirs` if you keep instructions for repeatable tasks, such as running your project checks or preparing a local demo.
 

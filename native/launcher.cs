@@ -138,16 +138,19 @@ namespace McpLauncher
             }
 
             string rootDir = Directory.GetCurrentDirectory();
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string nodePath = Path.Combine(pf, "nodejs", "node.exe");
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i].StartsWith("--root="))
                 {
                     rootDir = args[i].Substring(7);
                 }
+                else if (args[i].StartsWith("--node="))
+                {
+                    nodePath = args[i].Substring(7);
+                }
             }
-
-            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            string nodePath = Path.Combine(pf, "nodejs", "node.exe");
             if (!File.Exists(nodePath))
             {
                 Console.Error.WriteLine("Node.exe not found at absolute path: " + nodePath);
@@ -203,7 +206,7 @@ namespace McpLauncher
                 argBuilder.Append("\"").Append(scriptPath).Append("\"");
                 for (int i = 0; i < args.Length; i++)
                 {
-                    if (!args[i].StartsWith("--root="))
+                    if (!args[i].StartsWith("--root=") && !args[i].StartsWith("--node="))
                     {
                         argBuilder.Append(" ").Append(EscapeArgument(args[i]));
                     }

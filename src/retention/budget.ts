@@ -90,6 +90,35 @@ export function fitToBudget(
     out.truncated = true
   }
   const size = (): number => byteLength(JSON.stringify(out, null, 2))
+  const activeKeys = listKeys.filter(
+    (k) => Array.isArray(out[k]) && (out[k] as unknown[]).length > 0,
+  )
+  if (activeKeys.length === 1) {
+    const key = activeKeys[0] as string
+    const full = out[key] as unknown[]
+    if (size() > budgetBytes) {
+      const keep = largestFittingPrefix(
+        full.length,
+        (k) => {
+          const omittedCount = full.length - k
+          return byteLength(
+            JSON.stringify(
+              { ...out, [key]: full.slice(0, k), [`${key}Omitted`]: omittedCount, truncated: true },
+              null,
+              2,
+            ),
+          )
+        },
+        budgetBytes,
+      )
+      if (keep < full.length) {
+        out[key] = full.slice(0, keep)
+        omitted[key] = full.length - keep
+        mark()
+      }
+    }
+    return { payload: out, omitted }
+  }
   for (;;) {
     if (Object.keys(omitted).length > 0) mark()
     if (size() <= budgetBytes) break

@@ -11,8 +11,9 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import { gitTopLevel } from '../fs/git.ts'
-import { parsePatch } from '../fs/patch-parse.ts'
 import { resolveInRoots } from '../fs/paths.ts'
+import { foldPath } from '../platform.ts'
+import { parsePatchCached } from '../policy/targets.ts'
 import { canonWorkspace, formatAge, getHandoff } from '../tools/handoff.ts'
 import { findFuzzyWorkspaceDir } from '../tools/host.ts'
 import type { ActiveWorkspaceInfo, McphConfig, ToolScope } from '../types.ts'
@@ -60,10 +61,7 @@ export function ensureSessionRow(
     .get(sessionId) as { family_id: string; cwd: string }
 }
 
-const norm = (p: string): string =>
-  resolve(p)
-    .toLowerCase()
-    .replace(/[\\/]+$/, '')
+const norm = (p: string): string => foldPath(resolve(p)).replace(/[\\/]+$/, '')
 function contains(dir: string, p: string): boolean {
   const d = norm(dir)
   const x = norm(p)
@@ -123,7 +121,7 @@ export function shapeOf(tool: string, args: Record<string, unknown>): Shape {
     if (Array.isArray(args.files)) for (const f of args.files) add((f as { path?: unknown })?.path)
     if (typeof args.patch === 'string') {
       try {
-        for (const h of parsePatch(args.patch)) {
+        for (const h of parsePatchCached(args.patch)) {
           add(h.path)
           if (h.kind === 'update') add(h.moveTo)
         }
@@ -278,6 +276,10 @@ export class WorkspaceScopes {
     }
     ws = canonWorkspace(ws ?? start)
     this.derived.set(norm(start), { ws, at: this.now() })
+    if (this.derived.size > 256) {
+      const oldest = this.derived.keys().next().value
+      if (oldest !== undefined) this.derived.delete(oldest)
+    }
     return ws
   }
 

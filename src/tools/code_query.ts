@@ -3,9 +3,17 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
+import {
+  type BigIntStats,
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, constants as sqliteConstants } from 'node:sqlite'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import { gitDiff, gitLog, gitStatus } from '../fs/git.ts'
@@ -13,9 +21,10 @@ import { resolveInRoots, targetKey } from '../fs/paths.ts'
 import { resolveRgPath, runRgFiles, runRgSearch } from '../fs/rg.ts'
 import { detectAndDecodeText } from '../fs/textio.ts'
 import { computeFileVersionFromBytes } from '../fs/version.ts'
-import { isSelfProtected } from '../policy/reckless.ts'
+import { isSecretFile, isSelfProtected } from '../policy/reckless.ts'
 import {
   byteLength,
+  fitToBudget,
   largestFittingPrefix,
   TOOL_RESULT_BUDGET_BYTES,
   waterFill,
@@ -368,10 +377,6 @@ function takeReadChunk(
   return takeLinesWithinBudget(lines, readBudget(perOpBudget, jsonBytes(resolved) + spillBytes))
 }
 
-/** Secret-looking file names, mirroring the policy gate's secret-file rules for direct reads. */
-const SECRET_NAME_RE =
-  /^(?:\.env(?!\.(?:example|sample|template)$)|id_(?:rsa|ed25519|ecdsa|dsa|xmss)|\.npmrc$|\.pypirc$|\.netrc$|logins\.json$|key4\.db$|login data$|cookies(?:\.binarycookies)?$|web data$|.*\.(?:pem|key|pfx|p12|p8|kdbx|keychain|keychain-db)$)/i
-
 /**
  * Drops recursive-listing results that point at protected or secret files.
  * Relative rg paths are resolved against `base`, the directory the op searched.
@@ -384,14 +389,7 @@ function omitProtectedPaths<T>(
 ): { readonly kept: readonly T[]; readonly omitted: number } {
   const kept = items.filter((item) => {
     const abs = resolve(base, pathOf(item))
-    const norm = abs.replace(/\\/g, '/').toLowerCase()
-    const isSecretDir =
-      norm.includes('/library/keychains/') ||
-      norm.includes('/library/cookies/') ||
-      norm.endsWith('/.aws/credentials') ||
-      norm.endsWith('/.kube/config') ||
-      norm.endsWith('/.config/gh/hosts.yml')
-    return !(SECRET_NAME_RE.test(basename(abs)) || isSecretDir || isSelfProtected(abs, dataDir))
+    return !(isSecretFile(abs) || isSelfProtected(abs, dataDir))
   })
   return { kept, omitted: items.length - kept.length }
 }
@@ -420,10 +418,17 @@ function fitList<T>(
  * per-op reserve. Infinity for ops that are not plain reads or are too large to
  * estimate cheaply, so they take whatever share is left.
  */
+interface CachedReadFile {
+  readonly st: BigIntStats
+  readonly bytes: Buffer
+  readonly decoded: ReturnType<typeof detectAndDecodeText>
+}
+
 function readDemandBytes(
   opDef: Record<string, unknown>,
   ctx: ToolContext,
   roots: readonly string[],
+  readCache: Map<string, CachedReadFile>,
 ): number {
   if (opDef.op !== 'read' || typeof opDef.path !== 'string' || !opDef.path) {
     return Number.POSITIVE_INFINITY
@@ -431,10 +436,14 @@ function readDemandBytes(
   try {
     const safeCwd = resolveInRoots(ctx.cwd, ctx.cwd, roots, true)
     const resolved = resolveInRoots(opDef.path, safeCwd, roots, true)
-    if (Number(statSync(resolved, { bigint: true }).size) > MAX_READ_FILE_BYTES) {
-      return Number.POSITIVE_INFINITY
+    if (isSecretFile(resolved)) return READ_OP_RESERVE
+    const st = statSync(resolved, { bigint: true })
+    if (!st.isFile() || Number(st.size) > MAX_READ_FILE_BYTES) {
+      return st.isFile() ? Number.POSITIVE_INFINITY : READ_OP_RESERVE
     }
-    const decoded = detectAndDecodeText(readFileSync(resolved), resolved)
+    const bytes = readFileSync(resolved)
+    const decoded = detectAndDecodeText(bytes, resolved)
+    readCache.set(resolved, { st, bytes, decoded })
     const lines = decoded.text.split('\n')
     if (lines.at(-1) === '') lines.pop()
     const startLine =
@@ -461,6 +470,7 @@ function readLargeFileLineRange(
   endLineReq: number,
 ): {
   readonly lines: readonly string[]
+  readonly hasMoreLines: boolean
   readonly binary: boolean
   readonly sizeBytes: number
   readonly ext: string
@@ -469,6 +479,9 @@ function readLargeFileLineRange(
   readonly sha256Prefix?: string
 } {
   const st = statSync(filePath, { bigint: true })
+  if (!st.isFile()) {
+    throw new HarnessError(`Path is not a regular file: ${filePath}`, 'FS_BAD_PATH')
+  }
   const sizeBytes = Number(st.size)
   const ext = extname(filePath).toLowerCase()
 
@@ -483,13 +496,22 @@ function readLargeFileLineRange(
   try {
     const chunkBuf = Buffer.alloc(65536)
     const bytesRead = readSync(fd, chunkBuf, 0, 65536, 0)
+    let encoding: 'utf-8' | 'utf-16le' | 'utf-16be' = 'utf-8'
+    let startOffset = 0
     if (bytesRead > 0) {
       const firstChunk = chunkBuf.subarray(0, bytesRead)
-      if (firstChunk.includes(0)) {
+      if (bytesRead >= 2 && firstChunk[0] === 0xff && firstChunk[1] === 0xfe) {
+        encoding = 'utf-16le'
+        startOffset = 2
+      } else if (bytesRead >= 2 && firstChunk[0] === 0xfe && firstChunk[1] === 0xff) {
+        encoding = 'utf-16be'
+        startOffset = 2
+      } else if (firstChunk.includes(0)) {
         const magic = detectBinaryMagic(firstChunk, ext)
         const sha256Prefix = createHash('sha256').update(firstChunk).digest('hex').slice(0, 16)
         return {
           lines: [],
+          hasMoreLines: false,
           binary: true,
           sizeBytes,
           ext,
@@ -504,9 +526,10 @@ function readLargeFileLineRange(
     let currentLine = 1
     let lineBuf = ''
     const readBuf = Buffer.alloc(65536)
-    const decoder = new TextDecoder('utf-8', { fatal: false })
-    let fileOffset = 0
+    const decoder = new TextDecoder(encoding, { fatal: false })
+    let fileOffset = startOffset
     let prevEndedWithCr = false
+    let hasMoreLines = false
 
     const consumeText = (chunkText: string): void => {
       let idx = 0
@@ -520,7 +543,10 @@ function readLargeFileLineRange(
         }
         currentLine++
         lineBuf = ''
-        if (currentLine > endLineClamped) return
+        if (currentLine > endLineClamped) {
+          if (idx < chunkText.length) hasMoreLines = true
+          return
+        }
       }
       for (; idx < chunkText.length; idx++) {
         const ch = chunkText[idx]
@@ -532,7 +558,10 @@ function readLargeFileLineRange(
             }
             currentLine++
             lineBuf = ''
-            if (currentLine > endLineClamped) break
+            if (currentLine > endLineClamped) {
+              if (idx + 1 < chunkText.length) hasMoreLines = true
+              break
+            }
           } else {
             prevEndedWithCr = true
           }
@@ -542,7 +571,10 @@ function readLargeFileLineRange(
           }
           currentLine++
           lineBuf = ''
-          if (currentLine > endLineClamped) break
+          if (currentLine > endLineClamped) {
+            if (idx + 1 < chunkText.length) hasMoreLines = true
+            break
+          }
         } else {
           lineBuf += ch
         }
@@ -553,12 +585,15 @@ function readLargeFileLineRange(
       const n = readSync(fd, readBuf, 0, 65536, fileOffset)
       if (n <= 0) break
       let chunkStr = decoder.decode(readBuf.subarray(0, n), { stream: true })
-      if (fileOffset === 0 && chunkStr.startsWith('\uFEFF')) {
+      if (fileOffset === startOffset && startOffset === 0 && chunkStr.startsWith('\uFEFF')) {
         chunkStr = chunkStr.slice(1)
       }
       fileOffset += n
       consumeText(chunkStr)
-      if (currentLine > endLineClamped) break
+      if (currentLine > endLineClamped) {
+        if (!hasMoreLines && fileOffset < sizeBytes) hasMoreLines = true
+        break
+      }
     }
     const tailStr = decoder.decode()
     if (tailStr && currentLine <= endLineClamped) {
@@ -574,134 +609,101 @@ function readLargeFileLineRange(
       lines.push(lineBuf)
     }
 
-    return { lines, binary: false, sizeBytes, ext }
+    return { lines, hasMoreLines, binary: false, sizeBytes, ext }
   } finally {
     closeSync(fd)
   }
 }
 
-function validateReadOnlySql(rawSql: string): string {
-  const trimmed = rawSql.trim()
-  if (!trimmed) {
+const SAFE_INTROSPECTION_PRAGMAS = new Set([
+  'table_info',
+  'table_xinfo',
+  'table_list',
+  'index_list',
+  'index_info',
+  'index_xinfo',
+  'foreign_key_list',
+  'database_list',
+  'compile_options',
+  'collation_list',
+  'function_list',
+  'pragma_list',
+  'module_list',
+])
+
+const ALLOWED_SQL_STARTS = new Set(['SELECT', 'WITH', 'EXPLAIN', 'VALUES', 'PRAGMA'])
+
+/**
+ * Strips leading comments/whitespace, verifies a single statement starting with a read-only
+ * keyword, and returns the trimmed SQL body. Enforcement of read-only/no-ATTACH is done by
+ * SQLite itself via `readOnly: true`, `PRAGMA query_only = ON`, `limits.attach = 0`, and
+ * `setAuthorizer`.
+ */
+function prepareReadOnlySql(rawSql: string): string {
+  let s = rawSql.trim()
+  while (s.startsWith('--') || s.startsWith('/*')) {
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n')
+      s = nl === -1 ? '' : s.slice(nl + 1).trim()
+    } else {
+      const end = s.indexOf('*/')
+      s = end === -1 ? '' : s.slice(end + 2).trim()
+    }
+  }
+  if (!s) {
     throw new HarnessError('sql query cannot be empty', 'INVALID_ARGS', {
       hint: 'Provide a single SELECT, WITH, EXPLAIN, VALUES, or read-only PRAGMA query.',
     })
   }
-
-  let clean = trimmed
-  while (true) {
-    clean = clean.trim()
-    if (clean.startsWith('--')) {
-      const nl = clean.indexOf('\n')
-      if (nl === -1) {
-        clean = ''
-      } else {
-        clean = clean.slice(nl + 1)
-      }
-      continue
-    }
-    if (clean.startsWith('/*')) {
-      const endC = clean.indexOf('*/')
-      if (endC === -1) {
-        clean = ''
-      } else {
-        clean = clean.slice(endC + 2)
-      }
-      continue
-    }
-    break
+  const kw = /^[A-Za-z_]+/.exec(s)?.[0]?.toUpperCase()
+  if (!kw || !ALLOWED_SQL_STARTS.has(kw)) {
+    throw new HarnessError(
+      `Unsupported SQL statement '${kw ?? 'unknown'}' rejected in read-only op=sql`,
+      'INVALID_ARGS',
+      {
+        hint: 'op=sql is strictly read-only (SELECT/WITH/EXPLAIN/VALUES/read-only PRAGMA). Use exec with sqlite3/node for writes.',
+      },
+    )
   }
-
-  if (!clean) {
-    throw new HarnessError('sql query cannot be empty', 'INVALID_ARGS', {
-      hint: 'Provide a single SELECT, WITH, EXPLAIN, VALUES, or read-only PRAGMA query.',
-    })
-  }
-
-  let inSingleQuote = false
-  let inDoubleQuote = false
-  let inBacktick = false
-  let inBracket = false
-  let inLineComment = false
-  let inBlockComment = false
-  let semicolonIndex = -1
-  let parenDepth = 0
-  let mutatingTopKeyword = false
-
-  for (let i = 0; i < clean.length; i++) {
-    const ch = clean[i]
-    const nextCh = clean[i + 1]
-
-    if (inLineComment) {
-      if (ch === '\n') inLineComment = false
+  // Reject multiple statements by finding a semicolon outside quotes/comments with trailing tokens.
+  let quote: string | null = null
+  let inLine = false
+  let inBlock = false
+  let semi = -1
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    const n = s[i + 1]
+    if (inLine) {
+      if (c === '\n') inLine = false
       continue
     }
-    if (inBlockComment) {
-      if (ch === '*' && nextCh === '/') {
-        inBlockComment = false
+    if (inBlock) {
+      if (c === '*' && n === '/') {
+        inBlock = false
         i++
       }
       continue
     }
-
-    if (inSingleQuote) {
-      if (ch === "'") {
-        if (nextCh === "'") {
-          i++
-        } else {
-          inSingleQuote = false
-        }
+    if (quote) {
+      if (c === quote) {
+        if (quote !== '`' && quote !== ']' && n === quote) i++
+        else quote = null
       }
       continue
     }
-    if (inDoubleQuote) {
-      if (ch === '"') {
-        if (nextCh === '"') {
-          i++
-        } else {
-          inDoubleQuote = false
-        }
-      }
-      continue
-    }
-    if (inBacktick) {
-      if (ch === '`') inBacktick = false
-      continue
-    }
-    if (inBracket) {
-      if (ch === ']') inBracket = false
-      continue
-    }
-
-    if (ch === '-' && nextCh === '-') {
-      inLineComment = true
+    if (c === '-' && n === '-') {
+      inLine = true
       i++
-      continue
-    }
-    if (ch === '/' && nextCh === '*') {
-      inBlockComment = true
+    } else if (c === '/' && n === '*') {
+      inBlock = true
       i++
-      continue
-    }
-    if (ch === "'") {
-      inSingleQuote = true
-      continue
-    }
-    if (ch === '"') {
-      inDoubleQuote = true
-      continue
-    }
-    if (ch === '`') {
-      inBacktick = true
-      continue
-    }
-    if (ch === '[') {
-      inBracket = true
-      continue
-    }
-
-    if (semicolonIndex !== -1) {
-      if (ch && !/\s/.test(ch)) {
+    } else if (c === "'" || c === '"' || c === '`') {
+      quote = c
+    } else if (c === '[') {
+      quote = ']'
+    } else if (c === ';') {
+      semi = i
+      if (s.slice(i + 1).trim() !== '') {
         throw new HarnessError(
           'Multiple SQL statements are not allowed in op=sql',
           'INVALID_ARGS',
@@ -710,98 +712,10 @@ function validateReadOnlySql(rawSql: string): string {
           },
         )
       }
-      continue
-    }
-
-    if (ch === '(') {
-      parenDepth++
-      continue
-    }
-    if (ch === ')') {
-      parenDepth = Math.max(0, parenDepth - 1)
-      continue
-    }
-    if (ch === ';') {
-      semicolonIndex = i
-      continue
-    }
-
-    if (
-      parenDepth === 0 &&
-      ch &&
-      /[A-Za-z_]/.test(ch) &&
-      (i === 0 || !/[A-Za-z0-9_]/.test(clean[i - 1] ?? ''))
-    ) {
-      const wordMatch = clean.slice(i).match(/^[A-Za-z0-9_]+/)
-      const word = wordMatch?.[0]?.toUpperCase()
-      if (
-        word &&
-        [
-          'INSERT',
-          'UPDATE',
-          'DELETE',
-          'REPLACE',
-          'DROP',
-          'CREATE',
-          'ALTER',
-          'ATTACH',
-          'DETACH',
-          'VACUUM',
-          'REINDEX',
-        ].includes(word)
-      ) {
-        mutatingTopKeyword = true
-      }
+      break
     }
   }
-
-  const sqlBody = semicolonIndex !== -1 ? clean.slice(0, semicolonIndex).trim() : clean
-
-  const kwMatch = sqlBody.match(/^[A-Za-z0-9_]+/)
-  const kw = kwMatch ? kwMatch[0].toUpperCase() : undefined
-
-  const allowed = ['SELECT', 'WITH', 'EXPLAIN', 'VALUES', 'PRAGMA']
-  if (!kw || !allowed.includes(kw) || (kw !== 'SELECT' && mutatingTopKeyword)) {
-    throw new HarnessError(
-      `Mutating or unsupported SQL statement '${mutatingTopKeyword && kw !== 'SELECT' ? 'DML/DDL' : (kw ?? 'unknown')}' rejected in read-only op=sql`,
-      'INVALID_ARGS',
-      {
-        hint: 'op=sql is strictly read-only (SELECT/WITH/EXPLAIN/VALUES/read-only PRAGMA). Use exec with sqlite3/node for writes.',
-      },
-    )
-  }
-
-  if (kw === 'PRAGMA') {
-    let inQ = false
-    let qChar = ''
-    for (let i = 0; i < sqlBody.length; i++) {
-      const c = sqlBody[i]
-      if (inQ) {
-        if (c === qChar) {
-          if (sqlBody[i + 1] === qChar) {
-            i++
-          } else {
-            inQ = false
-          }
-        }
-      } else {
-        if (c === "'" || c === '"') {
-          inQ = true
-          qChar = c
-        } else if (c === '=') {
-          throw new HarnessError(
-            'Mutating PRAGMA assignment rejected in read-only op=sql',
-            'INVALID_ARGS',
-            {
-              hint: 'op=sql is strictly read-only (SELECT/WITH/EXPLAIN/VALUES/read-only PRAGMA). Use exec with sqlite3/node for writes.',
-            },
-          )
-        }
-      }
-    }
-  }
-
-  return sqlBody
+  return semi !== -1 ? s.slice(0, semi).trim() : s
 }
 /** Fields each op accepts (besides `op`) and the string fields it cannot run without. */
 const OP_FIELDS: Record<
@@ -948,8 +862,9 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
       const envelopeReserve = rawOps.length * 16
       const poolBytes = maxBytesTotal - envelopeReserve
       const fairShare = Math.max(256, Math.floor(poolBytes / rawOps.length))
+      const readCache = new Map<string, CachedReadFile>()
       const opBudgets = waterFill(
-        rawOps.map((opDef) => readDemandBytes(opDef, ctx, deps.roots)),
+        rawOps.map((opDef) => readDemandBytes(opDef, ctx, deps.roots, readCache)),
         poolBytes,
       )
 
@@ -983,8 +898,21 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
           const p = typeof opDef.path === 'string' ? opDef.path : ''
           if (!p) throw new HarnessError('read op requires path', 'INVALID_ARGS')
           const resolved = resolveInRoots(p, safeCwd, deps.roots, true)
+          if (rawOps.length > 1 && isSecretFile(resolved)) {
+            return {
+              op: 'read',
+              path: p,
+              needsApproval: true,
+              error:
+                'Secret file requires owner approval; request this file alone in a single-op code_query call.',
+            }
+          }
           const tKey = targetKey(resolved)
-          const st = statSync(resolved, { bigint: true })
+          const cached = readCache.get(resolved)
+          const st = cached?.st ?? statSync(resolved, { bigint: true })
+          if (!st.isFile()) {
+            throw new HarnessError(`Path is not a regular file: ${resolved}`, 'FS_BAD_PATH')
+          }
           if (Number(st.size) > MAX_READ_FILE_BYTES) {
             if (typeof opDef.start_line === 'number' || typeof opDef.end_line === 'number') {
               const startLineReq =
@@ -1017,7 +945,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
                 ctx.sessionId,
               )
               const shownEnd = chunk.count > 0 ? actualStart + chunk.count - 1 : actualStart - 1
-              const more = res.lines.length > chunk.count || chunk.cutLine
+              const more = res.hasMoreLines || res.lines.length > chunk.count || chunk.cutLine
               return {
                 op: 'read',
                 path: p,
@@ -1042,10 +970,10 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
               hint: 'File exceeds 4 MiB full read cap; pass start_line/end_line for ranged reads, or use artifact download_url or exec/python.',
             }
           }
-          const bytes = readFileSync(resolved)
+          const bytes = cached?.bytes ?? readFileSync(resolved)
           let decoded: ReturnType<typeof detectAndDecodeText>
           try {
-            decoded = detectAndDecodeText(bytes, resolved)
+            decoded = cached?.decoded ?? detectAndDecodeText(bytes, resolved)
           } catch (err) {
             if (err instanceof HarnessError && err.code === 'FS_NOT_TEXT') {
               const head = bytes.subarray(0, Math.min(bytes.byteLength, 65536))
@@ -1125,8 +1053,20 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
           const p = typeof opDef.path === 'string' ? opDef.path : ''
           if (!p) throw new HarnessError('outline op requires path', 'INVALID_ARGS')
           const resolved = resolveInRoots(p, safeCwd, deps.roots, true)
+          if (rawOps.length > 1 && isSecretFile(resolved)) {
+            return {
+              op: 'outline',
+              path: p,
+              needsApproval: true,
+              error:
+                'Secret file requires owner approval; request this file alone in a single-op code_query call.',
+            }
+          }
           const tKey = targetKey(resolved)
           const st = statSync(resolved, { bigint: true })
+          if (!st.isFile()) {
+            throw new HarnessError(`Path is not a regular file: ${resolved}`, 'FS_BAD_PATH')
+          }
           const bytes = readFileSync(resolved)
           if (bytes.byteLength > MAX_READ_FILE_BYTES) {
             throw new HarnessError(
@@ -1318,18 +1258,72 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
             throw new HarnessError('sql op requires path and sql', 'INVALID_ARGS')
           }
           const resolved = resolveInRoots(p, safeCwd, deps.roots, true)
-          const cleanSql = validateReadOnlySql(rawSql)
+          if (rawOps.length > 1 && isSecretFile(resolved)) {
+            return {
+              op: 'sql',
+              path: p,
+              needsApproval: true,
+              error:
+                'Secret file requires owner approval; request this file alone in a single-op code_query call.',
+            }
+          }
+          if (!statSync(resolved, { bigint: true }).isFile()) {
+            throw new HarnessError(`Path is not a regular file: ${resolved}`, 'FS_BAD_PATH')
+          }
+          const cleanSql = prepareReadOnlySql(rawSql)
           let sqliteDb: DatabaseSync | undefined
           try {
             sqliteDb = new DatabaseSync(resolved, { readOnly: true })
-            const allRows = sqliteDb.prepare(cleanSql).all() as readonly unknown[]
-            const rows = allRows.slice(0, 200)
+            sqliteDb.exec('PRAGMA query_only = ON;')
+            sqliteDb.limits.attach = 0
+            sqliteDb.setAuthorizer((action, arg1, arg2) => {
+              if (
+                action === sqliteConstants.SQLITE_SELECT ||
+                action === sqliteConstants.SQLITE_READ ||
+                action === sqliteConstants.SQLITE_FUNCTION ||
+                action === sqliteConstants.SQLITE_RECURSIVE
+              ) {
+                return sqliteConstants.SQLITE_OK
+              }
+              if (action === sqliteConstants.SQLITE_PRAGMA) {
+                if (
+                  arg2 === null ||
+                  (typeof arg1 === 'string' && SAFE_INTROSPECTION_PRAGMAS.has(arg1.toLowerCase()))
+                ) {
+                  return sqliteConstants.SQLITE_OK
+                }
+              }
+              return sqliteConstants.SQLITE_DENY
+            })
+            const collected: unknown[] = []
+            let totalRows = 0
+            let hasMore = false
+            for (const row of sqliteDb.prepare(cleanSql).iterate()) {
+              totalRows++
+              if (collected.length < 200) {
+                collected.push(row)
+              } else {
+                hasMore = true
+                if (totalRows >= 10_000) break
+              }
+            }
+            const baseObj = {
+              op: 'sql',
+              path: resolved,
+              rowCount: collected.length,
+              ...(hasMore ? { truncated: true, totalRows } : {}),
+              rows: collected,
+            }
+            const budgeted = fitToBudget(baseObj, ['rows'], TOOL_RESULT_BUDGET_BYTES)
+            const keptRows = (budgeted.payload as { rows: unknown[] }).rows
             return {
               op: 'sql',
               path: resolved,
-              rowCount: rows.length,
-              ...(allRows.length > 200 ? { truncated: true, totalRows: allRows.length } : {}),
-              rows,
+              rowCount: keptRows.length,
+              ...(hasMore || (budgeted.omitted.rows ?? 0) > 0
+                ? { truncated: true, totalRows }
+                : {}),
+              rows: keptRows,
             }
           } catch (err) {
             if (err instanceof HarnessError) throw err

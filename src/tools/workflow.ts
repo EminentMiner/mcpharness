@@ -10,6 +10,7 @@ import { HarnessError } from '../errors.ts'
 import { resolveInRoots } from '../fs/paths.ts'
 import { ensureSessionRow, workspaceSessionId } from '../http/workspaces.ts'
 import type { JobManager } from '../jobs/jobs.ts'
+import { foldPath } from '../platform.ts'
 import { discoverSkills, searchSkills } from '../skills/skills.ts'
 import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 import {
@@ -245,11 +246,11 @@ export function createWorkflowTool(
         }
       } catch {}
       if (jobs) {
-        const prefix = ws.toLowerCase()
+        const prefix = foldPath(ws)
         const recent = jobs
           .list()
           .filter((j) => {
-            const c = j.cwd.toLowerCase()
+            const c = foldPath(j.cwd)
             return c === prefix || c.startsWith(prefix + sep)
           })
           .sort((a, b) => b.startedAt - a.startedAt)
@@ -337,10 +338,10 @@ export function createWorkflowTool(
       status?: unknown
     }>
     const open = steps.filter((st) => st.status === 'pending' || st.status === 'in_progress')
-    const ws = (ctx.workspace ?? ctx.cwd).toLowerCase()
+    const ws = foldPath(ctx.workspace ?? ctx.cwd)
     const latest = new Map<string, { cmd: string; status: string; exitCode: number | null }>()
     for (const j of [...(jobs?.list() ?? [])].sort((a, b) => a.startedAt - b.startedAt)) {
-      const c = j.cwd.toLowerCase()
+      const c = foldPath(j.cwd)
       if (j.sessionId !== ctx.sessionId || (ws && c !== ws && !c.startsWith(ws + sep))) continue
       latest.set(j.commandPreview, {
         cmd: j.commandPreview,

@@ -32,6 +32,20 @@ namespace McpDesk
         private const int SM_YVIRTUALSCREEN = 77;
         private const int SM_CXVIRTUALSCREEN = 78;
         private const int SM_CYVIRTUALSCREEN = 79;
+        private const uint GA_ROOTOWNER = 3;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT pt);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
         [DllImport("user32.dll")]
         private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
@@ -189,7 +203,26 @@ namespace McpDesk
                 }
             }
 
+            if (Capture.IsProtectedHwnd(GetForegroundWindow()))
+            {
+                throw new DeskException("APPROVAL_DENIED", "Input refused: foreground window is protected.");
+            }
+
             CheckUipi(targetHwnd != IntPtr.Zero ? targetHwnd : GetForegroundWindow());
+        }
+
+        private static void AssertPointNotProtected(int px, int py)
+        {
+            POINT pt;
+            pt.X = px;
+            pt.Y = py;
+            IntPtr hit = WindowFromPoint(pt);
+            if (hit == IntPtr.Zero) return;
+            IntPtr root = GetAncestor(hit, GA_ROOTOWNER);
+            if (Capture.IsProtectedHwnd(hit) || (root != IntPtr.Zero && Capture.IsProtectedHwnd(root)))
+            {
+                throw new DeskException("APPROVAL_DENIED", "Input refused: target coordinate hits a protected window.");
+            }
         }
 
         private static void GetVirtualScreenMetrics(out int vx, out int vy, out int vw, out int vh)
@@ -222,6 +255,14 @@ namespace McpDesk
             absY = (int)yVal;
         }
 
+        public sealed class InputResult
+        {
+            public int ScreenX;
+            public int ScreenY;
+            public bool DryRun;
+            public List<object> Vks = new List<object>();
+        }
+
         /// <summary>Maps shot coordinates in the 0–1000 range to virtual-screen pixels.</summary>
         private static void ResolvePixel(Dictionary<string, object> p, out int px, out int py)
         {
@@ -242,6 +283,20 @@ namespace McpDesk
                 {
                     throw new DeskException("REF_STALE", "Unknown ref '" + refId + "' in shot " + shotId);
                 }
+                double normCx = mark.X + (mark.Width / 2.0);
+                double normCy = mark.Y + (mark.Height / 2.0);
+                int ox, oy, rw, rh;
+                if (UiaSnapshot.TryGetShotBounds(shotId, out ox, out oy, out rw, out rh) && rw > 0 && rh > 0)
+                {
+                    px = ox + (int)Math.Round((normCx * rw) / 1000.0);
+                    py = oy + (int)Math.Round((normCy * rh) / 1000.0);
+                }
+                else
+                {
+                    px = vx + (int)Math.Round((normCx * vw) / 1000.0);
+                    py = vy + (int)Math.Round((normCy * vh) / 1000.0);
+                }
+                return;
             }
             int normX = p.GetInt("x", -1);
             int normY = p.GetInt("y", -1);
@@ -276,16 +331,21 @@ namespace McpDesk
             py = vy + (vh / 2);
         }
 
-        public static void ExecuteInput(Dictionary<string, object> p)
+        public static InputResult ExecuteInput(Dictionary<string, object> p)
         {
             string action = p.GetString("action", "").ToLowerInvariant();
             string expectedHwnd = p.GetString("expectedHwnd", "");
+            bool dryRun = p.GetBool("dryRun", false);
             VerifySafety(IntPtr.Zero, expectedHwnd);
+            InputResult result = new InputResult();
+            result.DryRun = dryRun;
 
             if (action == "move" || action == "click" || action == "double_click" || action == "right_click")
             {
                 int px, py;
                 ResolvePixel(p, out px, out py);
+                result.ScreenX = px;
+                result.ScreenY = py;
                 int absX, absY;
                 AbsCoords(px, py, out absX, out absY);
 
@@ -337,7 +397,12 @@ namespace McpDesk
                     inputs.Add(up);
                 }
 
-                SendInputBatch(inputs);
+                if (!dryRun)
+                {
+                    AssertPointNotProtected(px, py);
+                    SendInputBatch(inputs);
+                }
+                return result;
             }
             else if (action == "drag")
             {
@@ -353,6 +418,8 @@ namespace McpDesk
                 pTo["y"] = p.GetInt("toY", 0);
                 pTo["ref"] = p.GetString("toRef", "");
                 ResolvePixel(pTo, out toX, out toY);
+                result.ScreenX = toX;
+                result.ScreenY = toY;
 
                 int absFromX, absFromY, absToX, absToY;
                 AbsCoords(fromX, fromY, out absFromX, out absFromY);
@@ -389,7 +456,13 @@ namespace McpDesk
                 up.data.mi.dwFlags = MOUSEEVENTF_LEFTUP | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
                 inputs.Add(up);
 
-                SendInputBatch(inputs);
+                if (!dryRun)
+                {
+                    AssertPointNotProtected(fromX, fromY);
+                    AssertPointNotProtected(toX, toY);
+                    SendInputBatch(inputs);
+                }
+                return result;
             }
             else if (action == "type")
             {
@@ -419,17 +492,45 @@ namespace McpDesk
                         inputs.Add(up);
                     }
                 }
-                SendInputBatch(inputs);
+                if (!dryRun) SendInputBatch(inputs);
+                return result;
             }
             else if (action == "hotkey")
             {
-                string keysStr = p.GetString("keys", "");
-                string[] parts = keysStr.Split(new char[] { '+', '-' }, StringSplitOptions.RemoveEmptyEntries);
+                List<string> parts = new List<string>();
+                List<object> keysList = p.GetList("keys");
+                if (keysList != null)
+                {
+                    foreach (object item in keysList)
+                    {
+                        string s = item as string;
+                        if (!string.IsNullOrEmpty(s)) parts.Add(s);
+                    }
+                }
+                else
+                {
+                    string keysStr = p.GetString("keys", "");
+                    string[] split = keysStr.Split(new char[] { '+', '-' }, StringSplitOptions.RemoveEmptyEntries);
+                    foreach (string s in split)
+                    {
+                        parts.Add(s);
+                    }
+                }
+
                 List<ushort> vks = new List<ushort>();
                 foreach (string part in parts)
                 {
                     ushort vk = ParseKeyName(part.Trim());
-                    if (vk != 0) vks.Add(vk);
+                    if (vk != 0)
+                    {
+                        vks.Add(vk);
+                        result.Vks.Add((int)vk);
+                    }
+                }
+
+                if (vks.Count == 0)
+                {
+                    throw new DeskException("INVALID_ARGS", "hotkey requires at least one valid key.");
                 }
 
                 List<INPUT> inputs = new List<INPUT>();
@@ -451,7 +552,8 @@ namespace McpDesk
                     inputs.Add(up);
                 }
 
-                SendInputBatch(inputs);
+                if (!dryRun) SendInputBatch(inputs);
+                return result;
             }
             else if (action == "scroll")
             {
@@ -476,10 +578,11 @@ namespace McpDesk
                     inputs.Add(mi);
                 }
 
-                if (inputs.Count > 0)
+                if (!dryRun && inputs.Count > 0)
                 {
                     SendInputBatch(inputs);
                 }
+                return result;
             }
             else
             {

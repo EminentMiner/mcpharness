@@ -20,15 +20,14 @@ import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import { gitStatus, gitTopLevel } from '../fs/git.ts'
 import { resolveInRoots } from '../fs/paths.ts'
-import { IS_WIN } from '../platform.ts'
+import { foldPath, IS_WIN } from '../platform.ts'
 import { fitToBudget, TOOL_RESULT_BUDGET_BYTES } from '../retention/budget.ts'
 import { discoverSkills, loadWorkspaceInstructions, searchSkills } from '../skills/skills.ts'
 import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
+import { readClipboard, writeClipboard } from './clipboard.ts'
 import { computeFileSha256Stream, inspectBinaryHeader, inspectTabularText } from './file_inspect.ts'
 import { formatAge, getHandoff, type HandoffRow, listTasks } from './handoff.ts'
 import {
-  posixClipboardRead,
-  posixClipboardWrite,
   posixEventLogs,
   posixNetDiag,
   posixOpen,
@@ -138,7 +137,7 @@ export async function workspaceGitSummary(cwd: string, signal?: AbortSignal): Pr
   } catch {
     top = ''
   }
-  if (!top || resolve(top).toLowerCase() === resolve(cwd).toLowerCase()) return status
+  if (!top || foldPath(resolve(top)) === foldPath(resolve(cwd))) return status
   const header = `repo root: ${resolve(top)} (workspace is a subfolder)`
   return status ? `${header}\n${status}` : header
 }
@@ -190,6 +189,16 @@ const BLOCKED_OPEN_EXTS = new Set([
   '.fileloc',
   '.mobileconfig',
   '.prefpane',
+  '.desktop',
+  '.appimage',
+  '.deb',
+  '.rpm',
+  '.run',
+  '.bin',
+  '.elf',
+  '.so',
+  '.flatpakref',
+  '.snap',
 ])
 
 function expandUserTarget(raw: string): string {
@@ -260,7 +269,7 @@ export function findFuzzyWorkspaceDir(rawTarget: string, cwd: string): string | 
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue
       const full = join(baseDir, entry.name)
-      const key = full.toLowerCase()
+      const key = foldPath(full)
       if (seen.has(key)) continue
       seen.add(key)
 
@@ -366,6 +375,7 @@ export interface PortFilterOptions {
   ports?: readonly number[]
   proto?: 'tcp' | 'udp' | 'all'
   includeSystem?: boolean
+  isWin?: boolean
 }
 
 export interface PortFilterResult {
@@ -394,10 +404,20 @@ const SYSTEM_PROCESS_NAMES = new Set([
   'sharingd',
   'identityservicesd',
   'launchd',
+  'systemd',
+  'systemd-resolve',
+  'systemd-resolved',
+  'systemd-timesyn',
+  'cupsd',
+  'avahi-daemon',
+  'dbus-daemon',
+  'rpcbind',
+  'dhclient',
+  'networkmanager',
 ])
 
-function isSystemPortRow(row: PortRow): boolean {
-  if (row.pid === 0 || row.pid === 4) return true
+function isSystemPortRow(row: PortRow, isWin: boolean): boolean {
+  if (isWin && (row.pid === 0 || row.pid === 4)) return true
   return SYSTEM_PROCESS_NAMES.has(row.process.toLowerCase().replace(/\.exe$/, ''))
 }
 
@@ -421,7 +441,7 @@ export function filterPortListeners(
   for (const row of candidates) {
     if (requested?.has(row.port) || opts.includeSystem) {
       shown.push(row)
-    } else if (isSystemPortRow(row)) {
+    } else if (isSystemPortRow(row, opts.isWin ?? IS_WIN)) {
       hidden.system++
     } else if (row.port >= EPHEMERAL_PORT_START) {
       hidden.ephemeral++
@@ -587,7 +607,7 @@ export function createHostTool(config: McphConfig, db?: HarnessDb): ToolDefiniti
     name: 'host',
     title: 'Host & Workspace Control',
     description:
-      'Full-computer host tool (Windows or macOS): switch workspace (switch_workspace), inspect OS/hardware/toolchains (system_info), network diagnostics (net_diag), list processes/ports, inspect binary/media/SQLite/tabular metadata (file_info), read event logs, access clipboard, or open files/URLs.',
+      'Full-computer host tool (Windows, macOS, or Linux): switch workspace (switch_workspace), inspect OS/hardware/toolchains (system_info), network diagnostics (net_diag), list processes/ports, inspect binary/media/SQLite/tabular metadata (file_info), read event logs, access clipboard, or open files/URLs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1309,13 +1329,7 @@ if ($errMsg) { $outObj['error'] = $errMsg }
       }
 
       if (action === 'clipboard_read') {
-        const psData = !IS_WIN
-          ? { text: await posixClipboardRead() }
-          : ((await runPowerShellJson(
-              `[pscustomobject]@{ text = (Get-Clipboard -Raw -ErrorAction SilentlyContinue) } | ConvertTo-Json`,
-              4000,
-            )) as { text?: string | null })
-        const text = psData.text ?? ''
+        const text = await readClipboard()
         return {
           content: [{ type: 'text', text }],
           structuredContent: { text, length: text.length },
@@ -1324,22 +1338,7 @@ if ($errMsg) { $outObj['error'] = $errMsg }
 
       if (action === 'clipboard_write') {
         const text = typeof args.text === 'string' ? args.text : ''
-        if (text === '') {
-          if (!IS_WIN) await posixClipboardWrite(text)
-          else
-            await runPowerShellJson(
-              `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear(); '{}'`,
-              4000,
-            )
-        } else {
-          const b64 = Buffer.from(text, 'utf8').toString('base64')
-          if (!IS_WIN) await posixClipboardWrite(text)
-          else
-            await runPowerShellJson(
-              `$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); Set-Clipboard -Value $t; '{}'`,
-              4000,
-            )
-        }
+        await writeClipboard(text)
         return {
           content: [
             { type: 'text', text: `Copied ${Buffer.byteLength(text, 'utf8')} bytes to clipboard.` },

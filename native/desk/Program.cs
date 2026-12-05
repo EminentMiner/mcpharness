@@ -139,7 +139,10 @@ namespace McpDesk
                         res["format"] = cr.Format;
                         res["mimeType"] = (cr.Format == "png") ? "image/png" : "image/jpeg";
                         res["imageBase64"] = cr.DataBase64;
-                        res["data"] = cr.DataBase64;
+                        res["scale"] = cr.Scale;
+                        res["monitor"] = cr.MonitorIndex;
+                        res["windowTitle"] = cr.WindowTitle ?? "";
+                        res["hwnd"] = cr.Hwnd ?? "";
                         res["redactedCount"] = cr.RedactedCount;
                         res["uiaTimedOut"] = cr.UiaTimedOut;
                         res["elements"] = cr.Elements;
@@ -149,9 +152,18 @@ namespace McpDesk
                     }
                     else if (op == "input")
                     {
-                        Input.ExecuteInput(p);
+                        Input.InputResult ir = Input.ExecuteInput(p);
                         Dictionary<string, object> res = new Dictionary<string, object>();
+                        res["ok"] = true;
                         res["success"] = true;
+                        res["action"] = p.GetString("action", "");
+                        res["screenX"] = ir.ScreenX;
+                        res["screenY"] = ir.ScreenY;
+                        if (ir.DryRun)
+                        {
+                            res["dryRun"] = true;
+                            res["vks"] = ir.Vks;
+                        }
                         resp["ok"] = true;
                         resp["result"] = res;
                     }
@@ -165,7 +177,14 @@ namespace McpDesk
 
                         string actionRes = UiaSnapshot.ExecuteUiaAction(action, shotId, refId, val, expectedHwnd);
                         Dictionary<string, object> res = new Dictionary<string, object>();
+                        res["ok"] = true;
+                        res["action"] = action;
+                        res["ref"] = refId;
                         res["actionResult"] = actionRes;
+                        if (action == "toggle")
+                        {
+                            res["state"] = actionRes;
+                        }
                         resp["ok"] = true;
                         resp["result"] = res;
                     }
