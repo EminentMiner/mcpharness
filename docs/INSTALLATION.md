@@ -31,7 +31,7 @@ The setup steps below work the same in Terminal. Use `cp mcph.config.example.jso
 macOS differences:
 
 - Shell commands run in `bash` by default. `shell: "powershell"` works if `pwsh` is installed; `cmd` is Windows-only.
-- Runtime data lives in `~/.mcpharness`. `"roots": ["*"]` gives access to `/`.
+- Runtime data lives in `~/.mcph`. `"roots": ["*"]` gives access to `/`.
 - Approval requests and the connection prompt appear as macOS notifications and dialogs. `elevated` commands ask for your administrator password.
 - `event_logs` reads the macOS unified log. Process and port listings cover your user's processes.
 - For `look`, allow the app that starts mcpharness (Terminal, iTerm, or your editor) under **System Settings → Privacy & Security**. It needs **Screen Recording** for screenshots and window listing. Interactive `desktop` input and UI control are Windows-only. Restart mcpharness after granting Screen Recording. Without this permission, `look` reports what is missing; it never returns a blank screenshot.
@@ -62,8 +62,9 @@ mcpharness also runs on Linux. It needs Node.js 26.7.0 or later and no compiler:
 
 Linux notes:
 
-- Runtime data lives in `~/.mcpharness`. `"roots": ["*"]` gives access to `/`.
-- `look` is capture-only on Linux (screenshots via `grim`, `scrot`, or `gnome-screenshot`; X11 window listing via `wmctrl` or `xdotool`). Interactive `desktop` input is Windows-only.
+- Runtime data lives in `~/.mcph`. `"roots": ["*"]` gives access to `/`.
+- `look` is capture-only on Linux and needs an X11 session with `wmctrl`, plus `maim`, ImageMagick `import`, or `scrot` for screenshots. Interactive `desktop` input is Windows-only.
+- Screen and window capture are refused on Wayland, because protected windows cannot be verified there.
 - Approval dialogs and notifications use `zenity` or `kdialog` and `notify-send` when available; clipboard access uses `wl-copy`/`wl-paste` (Wayland) or `xclip`/`xsel` (X11).
 - Run `npm start` (or use `systemd` to restart automatically on exit; `npm run start:supervised` uses `launcher.exe` on Windows).
 
@@ -189,7 +190,7 @@ Set `fullComputerAccess` to `true` and replace the workspace roots with `["*"]`.
 | `enableCodeMode` | Enabled by default. Set to `false` to disable scripted groups of tool calls. |
 | `publicPort`, `adminPort` | Select different ports if the defaults are busy. Use the new ports in the URLs and commands above. |
 | `approvalTimeoutMs` | Approval wait timeout in milliseconds (default `60000`). Unattended approval-required calls fail fast when no owner dashboard or desktop prompt is active. |
-| `dataDir` | Move runtime data such as the local database, logs, and compiled helpers. The default is `%LOCALAPPDATA%\mcpharness`. |
+| `dataDir` | Move runtime data such as the local database, logs, and compiled helpers. The default is `%LOCALAPPDATA%\mcph` on Windows and `~/.mcph` on macOS/Linux. |
 
 To use a separate configuration file, pass the same file to both commands.
 

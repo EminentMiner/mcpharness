@@ -41,11 +41,15 @@ function cleanIp(ip: string): string {
   return clean
 }
 
-/** Extracts an embedded IPv4 address from a deprecated IPv4-compatible IPv6 (::a.b.c.d / 0:0:0:0:0:0:x:y). */
+/** Extracts the IPv4 address embedded in an IPv4-compatible IPv6 address (::a.b.c.d), in any spelling. */
 function extractIpv4Compatible(clean: string): string | null {
-  const m = /^(?:0*:){0,5}:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(clean)
-  if (m?.[1] && isIP(m[1]) === 4) return m[1]
-  return null
+  // The URL parser canonicalizes every spelling to compressed hex, e.g. 0:0:0:0:0:0:127.0.0.1 -> ::7f00:1
+  const canonical = new URL(`http://[${clean}]`).hostname.slice(1, -1)
+  const m = /^::(?:([0-9a-f]{1,4}):)?([0-9a-f]{1,4})$/.exec(canonical)
+  if (!m?.[2]) return null
+  const high = Number.parseInt(m[1] ?? '0', 16)
+  const low = Number.parseInt(m[2], 16)
+  return `${high >>> 8}.${high & 0xff}.${low >>> 8}.${low & 0xff}`
 }
 
 /** True when `ip` is unparseable or belongs to loopback, private, CGNAT, link-local, multicast, or reserved ranges. */
