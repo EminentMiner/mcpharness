@@ -39,7 +39,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const config = loadConfig(argv)
   const db = openDatabase(config.dataDir)
 
-  const command = argv[0] ?? 'start'
+  // `npm start -- --config X` passes flags with no subcommand: that means start.
+  const command = argv[0] === undefined || argv[0].startsWith('-') ? 'start' : argv[0]
 
   if (command === 'admin-link') {
     const linkInfo = AdminHandler.createBootstrapLink(db, config.adminPort)

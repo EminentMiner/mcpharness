@@ -64,6 +64,41 @@ export class HarnessDb {
         PRAGMA user_version = 2;
       `)
     }
+    // CREATE TABLE IF NOT EXISTS never reshapes an existing table, so a pre-v2 `calls` keeps
+    // `stream_id REFERENCES mcp_streams`, and with mcp_streams dropped every insert fails.
+    const callsDdl = this.raw
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'calls'")
+      .get() as { sql?: string } | undefined
+    if (callsDdl?.sql?.includes('mcp_streams')) {
+      this.raw.exec('PRAGMA foreign_keys = OFF;')
+      try {
+        this.raw.exec(`
+          BEGIN;
+          CREATE TABLE calls_rebuild (
+            call_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES mcp_sessions(session_id),
+            tool_name TEXT NOT NULL,
+            args_digest TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK (outcome IN ('running','ok','error','cancelled','interrupted')),
+            error_code TEXT,
+            result_json TEXT,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER
+          ) STRICT;
+          INSERT INTO calls_rebuild SELECT call_id, session_id, tool_name, args_digest, outcome,
+            error_code, result_json, started_at, ended_at FROM calls;
+          DROP TABLE calls;
+          ALTER TABLE calls_rebuild RENAME TO calls;
+          CREATE INDEX IF NOT EXISTS idx_calls_outcome ON calls (outcome);
+          COMMIT;
+        `)
+      } catch (err) {
+        if (this.raw.isTransaction) this.raw.exec('ROLLBACK;')
+        throw err
+      } finally {
+        this.raw.exec('PRAGMA foreign_keys = ON;')
+      }
+    }
 
     if (dbPath !== ':memory:') {
       const modeRes = this.raw.prepare('PRAGMA journal_mode;').get() as

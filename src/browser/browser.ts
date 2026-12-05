@@ -275,6 +275,11 @@ export class BrowserManager {
     if (this.client && !this.client.closed) {
       return this.client
     }
+    if (this.client) {
+      // Chrome died: its tabs and sessions are gone, so stale entries would shadow the relaunch.
+      this.client = undefined
+      this.clearTabState()
+    }
     if (!this.launching) {
       this.launching = this.launchClient().finally(() => {
         this.launching = undefined
@@ -1352,6 +1357,10 @@ export class BrowserManager {
       await this.client.close()
       this.client = undefined
     }
+    this.clearTabState()
+  }
+
+  private clearTabState(): void {
     this.tabsMap.clear()
     this.targetToTab.clear()
     this.tabReady.clear()

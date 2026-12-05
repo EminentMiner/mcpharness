@@ -42,21 +42,30 @@ const execFileAsync = promisify(execFile)
 /** Model-facing text per exec response; leaves 1 KB for the status header. */
 const PAGE_BYTES = TOOL_RESULT_BUDGET_BYTES - 1024
 
+/** At least 4 bytes, so a page always fits one UTF-8 character and the cursor advances. */
 function clampPageBytes(raw: number | undefined): number {
-  return Math.min(raw ?? PAGE_BYTES, PAGE_BYTES)
+  return Math.max(4, Math.min(raw ?? PAGE_BYTES, PAGE_BYTES))
 }
 
 /**
  * Keep head and tail of an over-budget output; the middle is named by spill path
  * so the model can page the full raw output with from_spill polls.
+ * `lossy`: the live buffer already dropped the start, so the "head" is not the first line.
  */
-function shapeOutput(text: string, bodyBytes: number, jobId: string, spillPath?: string): string {
-  const excerpt = headTailExcerpt(text, bodyBytes)
-  if (excerpt.omittedBytes === 0) return text
+function shapeOutput(
+  text: string,
+  bodyBytes: number,
+  jobId: string,
+  spillPath?: string,
+  lossy = false,
+): string {
   const where = spillPath
     ? ` Full raw output: ${spillPath}. Page it with exec action=poll job_id=${jobId} from_spill=true offset=<nextOffset from the previous page>.`
     : ''
-  return `${excerpt.head}\n...[${excerpt.omittedBytes} bytes omitted from the middle.${where}]...\n${excerpt.tail}`
+  const dropped = lossy ? `...[earlier output scrolled out of the live buffer.${where}]...\n` : ''
+  const excerpt = headTailExcerpt(text, bodyBytes)
+  if (excerpt.omittedBytes === 0) return `${dropped}${text}`
+  return `${dropped}${excerpt.head}\n...[${excerpt.omittedBytes} bytes omitted from the middle.${where}]...\n${excerpt.tail}`
 }
 
 /** Read one page of the raw spill file at a byte offset, without splitting a UTF-8 sequence. */
@@ -422,7 +431,13 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
               status: polled.view.status,
               exitCode: polled.view.exitCode,
               durationMs: Date.now() - t0,
-              output: shapeOutput(polled.text, perCommandBody, jv.jobId, polled.spillPath),
+              output: shapeOutput(
+                polled.text,
+                perCommandBody,
+                jv.jobId,
+                polled.spillPath,
+                polled.lossy,
+              ),
             }
           }
         }
@@ -676,6 +691,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           Math.max(1024, maxBytes - NOTICE_RESERVE_BYTES),
           jobView.jobId,
           pollResult.spillPath,
+          pollResult.lossy,
         )
 
         let consequencesTrailer = ''
