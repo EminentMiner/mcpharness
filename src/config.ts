@@ -8,7 +8,13 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { HarnessError } from './errors.ts'
 import { IS_WIN } from './platform.ts'
-import type { McphConfig, PolicyMode, StaticClientConfig } from './types.ts'
+import {
+  type McphConfig,
+  POLICY_BYPASS_FEATURES,
+  type PolicyBypassFeature,
+  type PolicyMode,
+  type StaticClientConfig,
+} from './types.ts'
 
 /** Expands %VAR% (Windows style), plus a leading ~ and $VAR / ${VAR} on macOS/Linux. */
 function expandWinEnv(value: string): string {
@@ -94,6 +100,29 @@ function parseStaticClients(raw: unknown): readonly StaticClientConfig[] {
     throw new HarnessError('config.staticClients must be an array', 'INVALID_ARGS')
   }
   return raw as StaticClientConfig[]
+}
+
+const VALID_POLICY_BYPASS: ReadonlySet<string> = new Set(POLICY_BYPASS_FEATURES)
+
+function parsePolicyBypass(raw: unknown): readonly PolicyBypassFeature[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw)) {
+    throw new HarnessError(
+      `config.policyBypass must be an array of feature names. Valid values: ${POLICY_BYPASS_FEATURES.join(', ')}`,
+      'INVALID_ARGS',
+    )
+  }
+  const seen = new Set<PolicyBypassFeature>()
+  for (const item of raw) {
+    if (typeof item !== 'string' || !VALID_POLICY_BYPASS.has(item)) {
+      throw new HarnessError(
+        `Unknown config.policyBypass feature '${String(item)}'. Valid values: ${POLICY_BYPASS_FEATURES.join(', ')}`,
+        'INVALID_ARGS',
+      )
+    }
+    seen.add(item as PolicyBypassFeature)
+  }
+  return seen.size > 0 ? [...seen] : undefined
 }
 
 function detectTailscaleHostname(): string | undefined {
@@ -242,5 +271,6 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
     holdMs,
     approvalTimeoutMs,
     enableCodeMode,
+    policyBypass: parsePolicyBypass(raw.policyBypass),
   }
 }

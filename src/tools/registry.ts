@@ -39,6 +39,7 @@ export class ToolRegistry {
       rgPath: options.config.rgPath,
       dataDir: options.config.dataDir,
       db: options.db,
+      policyBypass: options.config.policyBypass,
     })
     const patchTool = createCodePatchTool({
       roots: options.config.roots,

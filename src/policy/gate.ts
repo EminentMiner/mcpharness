@@ -209,6 +209,7 @@ export class PolicyGate {
     const classifyOpts: ClassifyRiskOptions = {
       dataDir: this.config.dataDir,
       cwd: ctx.cwd,
+      policyBypass: this.config.policyBypass,
     }
 
     let decision: PolicyClassification = classifyRisk(
@@ -497,7 +498,10 @@ export class PolicyGate {
           'tool:call',
           tool.name,
           'ok',
-          JSON.stringify({ callId: ctx.callId }),
+          JSON.stringify({
+            callId: ctx.callId,
+            ...(decision.bypassed?.length ? { bypassed: decision.bypassed } : {}),
+          }),
         )
       })
       return res
@@ -537,6 +541,7 @@ export class PolicyGate {
             callId: ctx.callId,
             code: harnessErr.code,
             message: harnessErr.message,
+            ...(decision.bypassed?.length ? { bypassed: decision.bypassed } : {}),
           }),
         )
       })

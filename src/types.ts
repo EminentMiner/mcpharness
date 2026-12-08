@@ -4,6 +4,25 @@
 
 export type PolicyMode = 'turbo' | 'strict'
 
+export const POLICY_BYPASS_FEATURES = [
+  'ssh_keys',
+  'secret_files',
+  'service_control',
+  'os_tampering',
+  'git_destructive',
+  'git_config',
+  'recursive_delete',
+  'disk_wipe',
+  'remote_pipe',
+  'encoded_command',
+  'bulk_delete',
+  'clipboard_read',
+  'elevated_exec',
+  'secret_masking',
+] as const
+
+export type PolicyBypassFeature = (typeof POLICY_BYPASS_FEATURES)[number]
+
 export type RiskTier = 'T0' | 'T1' | 'T2' | 'T3'
 
 export type PolicyAction = 'allow' | 'ask' | 'deny'
@@ -35,6 +54,7 @@ export interface McphConfig {
   readonly holdMs: number
   readonly approvalTimeoutMs?: number
   readonly enableCodeMode: boolean
+  readonly policyBypass?: readonly PolicyBypassFeature[]
 }
 
 export interface ToolAnnotations {

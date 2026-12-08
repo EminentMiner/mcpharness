@@ -32,7 +32,7 @@ import {
 import { TextRetainer, truncateWithoutSplittingSurrogatePair } from '../retention/retain.ts'
 import { saveSessionSpill } from '../retention/spill.ts'
 import { loadWorkspaceInstructions } from '../skills/skills.ts'
-import type { ToolContext, ToolDefinition, ToolResult } from '../types.ts'
+import type { PolicyBypassFeature, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 
 function detectBinaryMagic(head: Buffer, ext: string): Record<string, unknown> {
   if (
@@ -208,6 +208,7 @@ export interface CodeQueryDeps {
   readonly db?: HarnessDb
   readonly observations?: FsObservationStore
   readonly spillWriter?: SpillWriter
+  readonly policyBypass?: readonly PolicyBypassFeature[]
 }
 
 /**
@@ -386,10 +387,11 @@ function omitProtectedPaths<T>(
   pathOf: (item: T) => string,
   base: string,
   dataDir?: string,
+  bypass?: ReadonlySet<PolicyBypassFeature>,
 ): { readonly kept: readonly T[]; readonly omitted: number } {
   const kept = items.filter((item) => {
     const abs = resolve(base, pathOf(item))
-    return !(isSecretFile(abs) || isSelfProtected(abs, dataDir))
+    return !(isSecretFile(abs, bypass) || isSelfProtected(abs, dataDir))
   })
   return { kept, omitted: items.length - kept.length }
 }
@@ -429,6 +431,7 @@ function readDemandBytes(
   ctx: ToolContext,
   roots: readonly string[],
   readCache: Map<string, CachedReadFile>,
+  bypass?: ReadonlySet<PolicyBypassFeature>,
 ): number {
   if (opDef.op !== 'read' || typeof opDef.path !== 'string' || !opDef.path) {
     return Number.POSITIVE_INFINITY
@@ -436,7 +439,7 @@ function readDemandBytes(
   try {
     const safeCwd = resolveInRoots(ctx.cwd, ctx.cwd, roots, true)
     const resolved = resolveInRoots(opDef.path, safeCwd, roots, true)
-    if (isSecretFile(resolved)) return READ_OP_RESERVE
+    if (isSecretFile(resolved, bypass)) return READ_OP_RESERVE
     const st = statSync(resolved, { bigint: true })
     if (!st.isFile() || Number(st.size) > MAX_READ_FILE_BYTES) {
       return st.isFile() ? Number.POSITIVE_INFINITY : READ_OP_RESERVE
@@ -773,6 +776,7 @@ function validateOpFields(opType: string, opDef: Record<string, unknown>): void 
  * Divides the result budget across operations. Reads return a version token even when the body is partial.
  */
 export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
+  const bypass = deps.policyBypass?.length ? new Set(deps.policyBypass) : undefined
   const observations =
     deps.observations ??
     (deps.db ? createSqliteObservationStore(deps.db) : createInMemoryObservationStore())
@@ -864,7 +868,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
       const fairShare = Math.max(256, Math.floor(poolBytes / rawOps.length))
       const readCache = new Map<string, CachedReadFile>()
       const opBudgets = waterFill(
-        rawOps.map((opDef) => readDemandBytes(opDef, ctx, deps.roots, readCache)),
+        rawOps.map((opDef) => readDemandBytes(opDef, ctx, deps.roots, readCache, bypass)),
         poolBytes,
       )
 
@@ -898,7 +902,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
           const p = typeof opDef.path === 'string' ? opDef.path : ''
           if (!p) throw new HarnessError('read op requires path', 'INVALID_ARGS')
           const resolved = resolveInRoots(p, safeCwd, deps.roots, true)
-          if (rawOps.length > 1 && isSecretFile(resolved)) {
+          if (rawOps.length > 1 && isSecretFile(resolved, bypass)) {
             return {
               op: 'read',
               path: p,
@@ -1053,7 +1057,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
           const p = typeof opDef.path === 'string' ? opDef.path : ''
           if (!p) throw new HarnessError('outline op requires path', 'INVALID_ARGS')
           const resolved = resolveInRoots(p, safeCwd, deps.roots, true)
-          if (rawOps.length > 1 && isSecretFile(resolved)) {
+          if (rawOps.length > 1 && isSecretFile(resolved, bypass)) {
             return {
               op: 'outline',
               path: p,
@@ -1135,7 +1139,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
             signal: ctx.signal,
           })
 
-          const visible = omitProtectedPaths(matches, (m) => m.path, safeCwd, deps.dataDir)
+          const visible = omitProtectedPaths(matches, (m) => m.path, safeCwd, deps.dataDir, bypass)
           const omitNote = omittedNote(visible.omitted)
           const fit = fitList(visible.kept, perOpBudget - 256, (kept) => ({
             op: 'search',
@@ -1174,7 +1178,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
             signal: ctx.signal,
           })
 
-          const visible = omitProtectedPaths(files, (f) => f, safeCwd, deps.dataDir)
+          const visible = omitProtectedPaths(files, (f) => f, safeCwd, deps.dataDir, bypass)
           const omitNote = omittedNote(visible.omitted)
           const fit = fitList(visible.kept, perOpBudget - 256, (kept) => ({
             op: 'glob',
@@ -1258,7 +1262,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
             throw new HarnessError('sql op requires path and sql', 'INVALID_ARGS')
           }
           const resolved = resolveInRoots(p, safeCwd, deps.roots, true)
-          if (rawOps.length > 1 && isSecretFile(resolved)) {
+          if (rawOps.length > 1 && isSecretFile(resolved, bypass)) {
             return {
               op: 'sql',
               path: p,

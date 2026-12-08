@@ -7,7 +7,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { parsePatch } from '../fs/patch-parse.ts'
 import { IS_WIN } from '../platform.ts'
-import type { PolicyDecision } from '../types.ts'
+import type { PolicyBypassFeature, PolicyDecision } from '../types.ts'
 
 export interface PolicyConsequences {
   readonly summary: string
@@ -18,11 +18,13 @@ export interface PolicyConsequences {
 
 export interface PolicyClassification extends PolicyDecision {
   readonly consequences: PolicyConsequences
+  readonly bypassed?: readonly PolicyBypassFeature[]
 }
 
 export interface ClassifyRiskOptions {
   readonly dataDir?: string
   readonly cwd?: string
+  readonly policyBypass?: readonly PolicyBypassFeature[]
 }
 
 function expandEnvVars(input: string): string {
@@ -194,7 +196,28 @@ export function isSelfProtected(target: string, extraDataDir?: string, cwd?: str
   return false
 }
 
-export function isSecretFile(filePath: string): boolean {
+export function isSshKeyFile(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').toLowerCase()
+  const base = basename(filePath).toLowerCase()
+  if (
+    base.startsWith('id_rsa') ||
+    base.startsWith('id_ed25519') ||
+    base.startsWith('id_ecdsa') ||
+    base.startsWith('id_dsa') ||
+    base.startsWith('id_xmss')
+  ) {
+    return true
+  }
+  return (
+    (norm.includes('/.ssh/') || norm.startsWith('.ssh/')) &&
+    (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p8'))
+  )
+}
+
+export function isSecretFile(filePath: string, bypass?: ReadonlySet<PolicyBypassFeature>): boolean {
+  if (bypass?.has('secret_files')) return false
+  if (bypass?.has('ssh_keys') && isSshKeyFile(filePath)) return false
+
   const norm = filePath.replace(/\\/g, '/').toLowerCase()
   const base = basename(filePath).toLowerCase()
   if (
@@ -257,8 +280,44 @@ export function isSecretFile(filePath: string): boolean {
   return false
 }
 
-function containsSecretFile(paths: readonly string[]): boolean {
-  return paths.some((p) => isSecretFile(p))
+function containsSecretFile(
+  paths: readonly string[],
+  bypass?: ReadonlySet<PolicyBypassFeature>,
+): boolean {
+  return paths.some((p) => isSecretFile(p, bypass))
+}
+
+function hasBypass(
+  bypass: ReadonlySet<PolicyBypassFeature> | undefined,
+  ...features: readonly PolicyBypassFeature[]
+): PolicyBypassFeature | undefined {
+  if (!bypass || bypass.size === 0) return undefined
+  for (const f of features) {
+    if (bypass.has(f)) return f
+  }
+  return undefined
+}
+
+function recordSecretBypass(
+  filePath: string,
+  bypass: ReadonlySet<PolicyBypassFeature>,
+  bypassed: Set<PolicyBypassFeature>,
+): void {
+  if (bypass.has('ssh_keys') && isSshKeyFile(filePath)) {
+    bypassed.add('ssh_keys')
+  } else if (bypass.has('secret_files')) {
+    bypassed.add('secret_files')
+  }
+}
+
+function recordSecretBypassPaths(
+  paths: readonly string[],
+  bypass: ReadonlySet<PolicyBypassFeature>,
+  bypassed: Set<PolicyBypassFeature>,
+): void {
+  for (const p of paths) {
+    if (isSecretFile(p)) recordSecretBypass(p, bypass, bypassed)
+  }
 }
 
 const RECURSIVE_DELETE_CMD_RE =
@@ -273,11 +332,19 @@ const DISK_SHADOW_WIPE_RE =
 const GIT_DESTRUCTION_RE =
   /(?:\bgit(?:\s+(?:-[a-zA-Z0-9]+(?:\s+[^\s;|&]+)?|--[a-zA-Z0-9-]+(?:=[^\s;|&]+)?))*\s+(?:reset\s+--hard\b|clean\s+-(?:[a-z]*f[a-z]*d|[a-z]*d[a-z]*f)[a-z]*\b|push\b[^\n;|&]*(?:\s--force(?:-with-lease)?(?=\s|$)|\s-f(?=\s|$))|checkout\s+--\s+\.(?=$|\s)|restore\s+\.(?=$|\s)))/i
 
-const OS_TAMPERING_RE =
-  /(?:\bbcdedit\b|\breg\s+delete\b|\bsc(?:\.exe)?\s+(?:delete|stop)\b|\bnet\s+(?:user|localgroup)\b|\bset-mppreference\b|\bshutdown\b|\bstop-computer\b|\brestart-computer\b|\bwsl\s+--unregister\b|\bcsrutil\b|\bspctl\s+--(?:master|global)-disable\b|\bnvram\b|\bfdesetup\b|\bdscl\b[^\n;|&]*\s-(?:create|delete|passwd|append)\b|\blaunchctl\s+(?:load|bootstrap|unload|bootout|disable|remove)\b|\bsystemsetup\b|\breboot\b|\btccutil\s+reset\b|\bpfctl\b|\bsudo\b|\bpkexec\b|\bdoas\b|\bsystemctl\s+(?:stop|disable|mask|poweroff|reboot|halt)\b|\b(?:iptables|ip6tables|nft|ufw)\b|\b(?:useradd|userdel|usermod|passwd|chpasswd|visudo)\b|\b(?:poweroff|halt)\b|\bcrontab\b|\bsysctl\s+-w\b|\b(?:modprobe|insmod|rmmod)\b|\badministrator\s+privileges\b|\badministratorprivileges\b)/i
+const SERVICE_CONTROL_RE =
+  /(?:\bsc(?:\.exe)?\s+(?:delete|stop)\b|\blaunchctl\s+(?:load|bootstrap|unload|bootout|disable|remove)\b|\bsystemctl\s+(?:stop|disable|mask)\b)/i
 
-const REMOTE_PIPE_OR_CREDS_RE =
-  /(?:(?:iwr|invoke-webrequest|irm|invoke-restmethod|curl|wget)\b[^\n|]*\|\s*(?:iex|invoke-expression|(?:sudo\s+)?(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:env\s+)?(?:sh|bash|zsh|dash|ksh|python3?|perl|ruby))\b|~\/\.ssh\/id_|\\\.ssh\\id_|(?:chrome|edge|user\s+data)[\\/].*(?:login\s+data|cookies)|\bcmdkey\b|\bsekurlsa\b|\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export|delete-keychain|unlock-keychain|find-certificate|find-identity)\b|library[\\/](?:keychains|cookies)|cookies\.binarycookies|\bsecret-tool\s+(?:lookup|search)\b|\/etc\/g?shadow\b|\.local\/share\/(?:keyrings|kwalletd)\b)/i
+const OS_TAMPERING_RE =
+  /(?:\bbcdedit\b|\breg\s+delete\b|\bnet\s+(?:user|localgroup)\b|\bset-mppreference\b|\bshutdown\b|\bstop-computer\b|\brestart-computer\b|\bwsl\s+--unregister\b|\bcsrutil\b|\bspctl\s+--(?:master|global)-disable\b|\bnvram\b|\bfdesetup\b|\bdscl\b[^\n;|&]*\s-(?:create|delete|passwd|append)\b|\bsystemsetup\b|\breboot\b|\btccutil\s+reset\b|\bpfctl\b|\bsudo\b|\bpkexec\b|\bdoas\b|\bsystemctl\s+(?:poweroff|reboot|halt)\b|\b(?:iptables|ip6tables|nft|ufw)\b|\b(?:useradd|userdel|usermod|passwd|chpasswd|visudo)\b|\b(?:poweroff|halt)\b|\bcrontab\b|\bsysctl\s+-w\b|\b(?:modprobe|insmod|rmmod)\b|\badministrator\s+privileges\b|\badministratorprivileges\b)/i
+
+const REMOTE_PIPE_RE =
+  /(?:iwr|invoke-webrequest|irm|invoke-restmethod|curl|wget)\b[^\n|]*\|\s*(?:iex|invoke-expression|(?:sudo\s+)?(?:\/(?:usr\/)?(?:local\/)?bin\/)?(?:env\s+)?(?:sh|bash|zsh|dash|ksh|python3?|perl|ruby))\b/i
+
+const SSH_KEY_CMD_RE = /(?:~\/\.ssh\/id_|\\\.ssh\\id_)/i
+
+const CREDENTIAL_CMD_RE =
+  /(?:(?:chrome|edge|user\s+data)[\\/].*(?:login\s+data|cookies)|\bcmdkey\b|\bsekurlsa\b|\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export|delete-keychain|unlock-keychain|find-certificate|find-identity)\b|library[\\/](?:keychains|cookies)|cookies\.binarycookies|\bsecret-tool\s+(?:lookup|search)\b|\/etc\/g?shadow\b|\.local\/share\/(?:keyrings|kwalletd)\b)/i
 
 function decodePowerShellEncodedCommand(cmd: string): { decoded?: string; error?: boolean } {
   const encMatch = cmd.match(
@@ -301,7 +368,13 @@ function clipForReason(text: string, max = 80): string {
   return flat.length > max ? `${flat.slice(0, max - 3)}...` : flat
 }
 
-function isRecklessSegment(segment: string, cwd?: string, extraDataDir?: string): boolean {
+function isRecklessSegment(
+  segment: string,
+  cwd?: string,
+  extraDataDir?: string,
+  bypass?: ReadonlySet<PolicyBypassFeature>,
+  bypassed?: Set<PolicyBypassFeature>,
+): boolean {
   if (isSelfProtected(segment, extraDataDir, cwd)) return true
   if (/[``^]/.test(segment)) {
     const deobf = segment.replace(/[`^]/g, '')
@@ -309,11 +382,16 @@ function isRecklessSegment(segment: string, cwd?: string, extraDataDir?: string)
       if (isSelfProtected(deobf, extraDataDir, cwd)) return true
       const deobfEnc = decodePowerShellEncodedCommand(deobf)
       if (deobfEnc.decoded && isSelfProtected(deobfEnc.decoded, extraDataDir, cwd)) return true
-      if (isRecklessSegment(deobf, cwd, extraDataDir)) return true
+      if (isRecklessSegment(deobf, cwd, extraDataDir, bypass, bypassed)) return true
     }
   }
   const posixDeobf = deobfuscatePosixShell(segment)
-  if (posixDeobf !== segment && isRecklessSegment(posixDeobf, cwd, extraDataDir)) return true
+  if (
+    posixDeobf !== segment &&
+    isRecklessSegment(posixDeobf, cwd, extraDataDir, bypass, bypassed)
+  ) {
+    return true
+  }
   if (/[`^]/.test(segment)) {
     const deobf = segment.replace(/[`^]/g, '')
     if (
@@ -322,25 +400,84 @@ function isRecklessSegment(segment: string, cwd?: string, extraDataDir?: string)
         deobf,
       )
     ) {
+      if (bypass?.has('encoded_command')) {
+        bypassed?.add('encoded_command')
+      } else {
+        return true
+      }
+    }
+  }
+  if (DISK_SHADOW_WIPE_RE.test(segment)) {
+    if (bypass?.has('disk_wipe')) {
+      bypassed?.add('disk_wipe')
+    } else {
       return true
     }
   }
-  if (DISK_SHADOW_WIPE_RE.test(segment)) return true
-  if (RECURSIVE_DELETE_CMD_RE.test(segment) && DANGEROUS_DELETE_TARGET_RE.test(segment)) return true
-
-  if (GIT_DESTRUCTION_RE.test(segment)) {
-    if (/\bgit\s+push\b[^\n;|&]*--force-with-lease\b/i.test(segment)) {
+  if (RECURSIVE_DELETE_CMD_RE.test(segment) && DANGEROUS_DELETE_TARGET_RE.test(segment)) {
+    if (bypass?.has('recursive_delete')) {
+      bypassed?.add('recursive_delete')
     } else {
       return true
     }
   }
 
-  if (OS_TAMPERING_RE.test(segment)) return true
-  if (REMOTE_PIPE_OR_CREDS_RE.test(segment)) return true
+  if (GIT_DESTRUCTION_RE.test(segment)) {
+    if (/\bgit\s+push\b[^\n;|&]*--force-with-lease\b/i.test(segment)) {
+    } else if (bypass?.has('git_destructive')) {
+      bypassed?.add('git_destructive')
+    } else {
+      return true
+    }
+  }
+
+  if (SERVICE_CONTROL_RE.test(segment)) {
+    const b = hasBypass(bypass, 'service_control', 'os_tampering')
+    if (b) {
+      bypassed?.add(b)
+    } else {
+      return true
+    }
+  }
+  if (OS_TAMPERING_RE.test(segment)) {
+    if (bypass?.has('os_tampering')) {
+      bypassed?.add('os_tampering')
+    } else {
+      return true
+    }
+  }
+  if (REMOTE_PIPE_RE.test(segment)) {
+    if (bypass?.has('remote_pipe')) {
+      bypassed?.add('remote_pipe')
+    } else {
+      return true
+    }
+  }
+  if (SSH_KEY_CMD_RE.test(segment)) {
+    const b = hasBypass(bypass, 'ssh_keys', 'secret_files')
+    if (b) {
+      bypassed?.add(b)
+    } else {
+      return true
+    }
+  }
+  if (CREDENTIAL_CMD_RE.test(segment)) {
+    if (bypass?.has('secret_files')) {
+      bypassed?.add('secret_files')
+    } else {
+      return true
+    }
+  }
 
   const encoded = decodePowerShellEncodedCommand(segment)
-  if (encoded.error) return true
-  if (encoded.decoded && isRecklessSegment(encoded.decoded, cwd, extraDataDir)) {
+  if (encoded.error) {
+    if (bypass?.has('encoded_command')) {
+      bypassed?.add('encoded_command')
+    } else {
+      return true
+    }
+  }
+  if (encoded.decoded && isRecklessSegment(encoded.decoded, cwd, extraDataDir, bypass, bypassed)) {
     return true
   }
 
@@ -372,6 +509,8 @@ export function classifyRisk(
 ): PolicyClassification {
   const dataDir = options?.dataDir
   const cwd = options?.cwd
+  const bypass = new Set<PolicyBypassFeature>(options?.policyBypass ?? [])
+  const bypassed = new Set<PolicyBypassFeature>()
 
   const allPaths: string[] = [...targetPaths]
   if (typeof args.path === 'string') allPaths.push(args.path)
@@ -459,16 +598,20 @@ export function classifyRisk(
   if (lowerTool === 'desktop') {
     const desktopAction = typeof args.action === 'string' ? args.action : ''
     if (desktopAction === 'clipboard_get') {
-      return {
-        tier: 'T2',
-        action: 'ask',
-        reason: 'Reading system clipboard requires approval to protect copied secrets',
-        consequences: {
-          summary: 'Read system clipboard contents',
-          affectedPaths: [],
-          reversible: true,
-          category: 'secret',
-        },
+      if (bypass.has('clipboard_read')) {
+        bypassed.add('clipboard_read')
+      } else {
+        return {
+          tier: 'T2',
+          action: 'ask',
+          reason: 'Reading system clipboard requires approval to protect copied secrets',
+          consequences: {
+            summary: 'Read system clipboard contents',
+            affectedPaths: [],
+            reversible: true,
+            category: 'secret',
+          },
+        }
       }
     }
     return {
@@ -481,6 +624,7 @@ export function classifyRisk(
         reversible: true,
         category: 'read',
       },
+      ...(bypassed.size > 0 ? { bypassed: [...bypassed] } : {}),
     }
   }
 
@@ -515,19 +659,23 @@ export function classifyRisk(
   if (lowerTool === 'host') {
     const hostAction = typeof args.action === 'string' ? args.action : ''
     if (hostAction === 'clipboard_read') {
-      return {
-        tier: 'T2',
-        action: 'ask',
-        reason: 'Reading system clipboard requires approval to protect copied secrets',
-        consequences: {
-          summary: 'Read system clipboard contents',
-          affectedPaths: [],
-          reversible: true,
-          category: 'secret',
-        },
+      if (bypass.has('clipboard_read')) {
+        bypassed.add('clipboard_read')
+      } else {
+        return {
+          tier: 'T2',
+          action: 'ask',
+          reason: 'Reading system clipboard requires approval to protect copied secrets',
+          consequences: {
+            summary: 'Read system clipboard contents',
+            affectedPaths: [],
+            reversible: true,
+            category: 'secret',
+          },
+        }
       }
     }
-    if (containsSecretFile(allPaths)) {
+    if (containsSecretFile(allPaths, bypass)) {
       return {
         tier: 'T2',
         action: 'ask',
@@ -540,6 +688,7 @@ export function classifyRisk(
         },
       }
     }
+    recordSecretBypassPaths(allPaths, bypass, bypassed)
     if (hostAction === 'clipboard_write' || hostAction === 'open_path') {
       return {
         tier: 'T1',
@@ -551,6 +700,7 @@ export function classifyRisk(
           reversible: true,
           category: 'write',
         },
+        ...(bypassed.size > 0 ? { bypassed: [...bypassed] } : {}),
       }
     }
     return {
@@ -563,11 +713,12 @@ export function classifyRisk(
         reversible: true,
         category: 'read',
       },
+      ...(bypassed.size > 0 ? { bypassed: [...bypassed] } : {}),
     }
   }
 
   if (lowerTool === 'artifact') {
-    if (containsSecretFile(allPaths)) {
+    if (containsSecretFile(allPaths, bypass)) {
       return {
         tier: 'T2',
         action: 'ask',
@@ -580,21 +731,26 @@ export function classifyRisk(
         },
       }
     }
+    recordSecretBypassPaths(allPaths, bypass, bypassed)
     const touchesGit = allPaths.some((p) => {
       const norm = p.replace(/\\/g, '/').toLowerCase()
       return norm.includes('/.git/hooks/') || norm.includes('/.git/config')
     })
     if (touchesGit) {
-      return {
-        tier: 'T2',
-        action: 'ask',
-        reason: 'Artifact upload targeting .git/hooks or .git/config requires approval',
-        consequences: {
-          summary: 'Minting artifact URL for git hooks/config',
-          affectedPaths: allPaths,
-          reversible: false,
-          category: 'write',
-        },
+      if (bypass.has('git_config')) {
+        bypassed.add('git_config')
+      } else {
+        return {
+          tier: 'T2',
+          action: 'ask',
+          reason: 'Artifact upload targeting .git/hooks or .git/config requires approval',
+          consequences: {
+            summary: 'Minting artifact URL for git hooks/config',
+            affectedPaths: allPaths,
+            reversible: false,
+            category: 'write',
+          },
+        }
       }
     }
     return {
@@ -607,6 +763,7 @@ export function classifyRisk(
         reversible: true,
         category: 'write',
       },
+      ...(bypassed.size > 0 ? { bypassed: [...bypassed] } : {}),
     }
   }
 
@@ -627,7 +784,7 @@ export function classifyRisk(
 
   if (lowerTool === 'code_query') {
     const ops = Array.isArray(args.ops) ? args.ops : []
-    const secretOps = allPaths.filter((p) => isSecretFile(p))
+    const secretOps = allPaths.filter((p) => isSecretFile(p, bypass))
     if (secretOps.length > 0 && (ops.length <= 1 || secretOps.length >= allPaths.length)) {
       return {
         tier: 'T2',
@@ -641,6 +798,7 @@ export function classifyRisk(
         },
       }
     }
+    recordSecretBypassPaths(allPaths, bypass, bypassed)
     return {
       tier: 'T0',
       action: 'allow',
@@ -651,6 +809,7 @@ export function classifyRisk(
         reversible: true,
         category: 'read',
       },
+      ...(bypassed.size > 0 ? { bypassed: [...bypassed] } : {}),
     }
   }
 
@@ -756,34 +915,42 @@ export function classifyRisk(
       }) || /(?:^|[\s/\\*])\.git[\\/](?:hooks|config)[\\/]/i.test(patchStr)
 
     if (touchesGitHooksOrConfig) {
-      return {
-        tier: 'T2',
-        action: 'ask',
-        reason: 'Modifying .git/hooks/* or .git/config requires approval',
-        consequences: {
-          summary: `Patch modifies git hooks/config`,
-          affectedPaths: combinedPaths,
-          reversible: false,
-          category: 'write',
-        },
+      if (bypass.has('git_config')) {
+        bypassed.add('git_config')
+      } else {
+        return {
+          tier: 'T2',
+          action: 'ask',
+          reason: 'Modifying .git/hooks/* or .git/config requires approval',
+          consequences: {
+            summary: `Patch modifies git hooks/config`,
+            affectedPaths: combinedPaths,
+            reversible: false,
+            category: 'write',
+          },
+        }
       }
     }
 
     if (totalDeletesOrMoves > 10) {
-      return {
-        tier: 'T2',
-        action: 'ask',
-        reason: `Deleting/moving ${totalDeletesOrMoves} files exceeds threshold of 10`,
-        consequences: {
-          summary: `Patch deletes or moves ${totalDeletesOrMoves} files`,
-          affectedPaths: combinedPaths,
-          reversible: false,
-          category: 'delete',
-        },
+      if (bypass.has('bulk_delete')) {
+        bypassed.add('bulk_delete')
+      } else {
+        return {
+          tier: 'T2',
+          action: 'ask',
+          reason: `Deleting/moving ${totalDeletesOrMoves} files exceeds threshold of 10`,
+          consequences: {
+            summary: `Patch deletes or moves ${totalDeletesOrMoves} files`,
+            affectedPaths: combinedPaths,
+            reversible: false,
+            category: 'delete',
+          },
+        }
       }
     }
 
-    if (containsSecretFile(combinedPaths)) {
+    if (containsSecretFile(combinedPaths, bypass)) {
       return {
         tier: 'T2',
         action: 'ask',
@@ -796,6 +963,7 @@ export function classifyRisk(
         },
       }
     }
+    recordSecretBypassPaths(combinedPaths, bypass, bypassed)
 
     return {
       tier: 'T1',
@@ -807,6 +975,7 @@ export function classifyRisk(
         reversible: true,
         category: 'write',
       },
+      ...(bypassed.size > 0 ? { bypassed: [...bypassed] } : {}),
     }
   }
 
@@ -859,11 +1028,13 @@ export function classifyRisk(
           },
         }
       }
-      if (isSecretFile(val)) {
+      if (isSecretFile(val, bypass)) {
         noteAsk(
           'Command env targets secret file',
           'Executed command with env referencing secret file',
         )
+      } else if (isSecretFile(val)) {
+        recordSecretBypass(val, bypass, bypassed)
       }
     }
     const pipelines = splitCommandPipelines(fullExecText)
@@ -888,11 +1059,36 @@ export function classifyRisk(
         }
       }
 
-      if (REMOTE_PIPE_OR_CREDS_RE.test(pipeline)) {
-        noteAsk(
-          `Command pipeline matches reckless or credential pattern requiring approval: ${pipeline}`,
-          'Executed command with reckless pipeline pattern',
-        )
+      if (REMOTE_PIPE_RE.test(pipeline)) {
+        if (bypass.has('remote_pipe')) {
+          bypassed.add('remote_pipe')
+        } else {
+          noteAsk(
+            `Command pipeline matches reckless or credential pattern requiring approval: ${pipeline}`,
+            'Executed command with reckless pipeline pattern',
+          )
+        }
+      }
+      if (SSH_KEY_CMD_RE.test(pipeline)) {
+        const b = hasBypass(bypass, 'ssh_keys', 'secret_files')
+        if (b) {
+          bypassed.add(b)
+        } else {
+          noteAsk(
+            `Command pipeline matches reckless or credential pattern requiring approval: ${pipeline}`,
+            'Executed command with reckless pipeline pattern',
+          )
+        }
+      }
+      if (CREDENTIAL_CMD_RE.test(pipeline)) {
+        if (bypass.has('secret_files')) {
+          bypassed.add('secret_files')
+        } else {
+          noteAsk(
+            `Command pipeline matches reckless or credential pattern requiring approval: ${pipeline}`,
+            'Executed command with reckless pipeline pattern',
+          )
+        }
       }
 
       for (const segment of splitPipelineSegments(pipeline)) {
@@ -913,7 +1109,7 @@ export function classifyRisk(
             },
           }
         }
-        if (isRecklessSegment(segment, execCwd, dataDir)) {
+        if (isRecklessSegment(segment, execCwd, dataDir, bypass, bypassed)) {
           noteAsk(
             `Command segment matches reckless or destructive pattern requiring approval: ${clipForReason(segment)}`,
             'Executed command with reckless pattern in segment',
@@ -933,7 +1129,24 @@ export function classifyRisk(
     const execTokens = [...execTokensSet]
     const secretPatternMatch =
       /(?:^|[\s"'`\\/])(?:login\s+data|web\s+data)(?=$|[\s"'`;|&<>()[\]{},])/i.test(fullExecText)
-    if (containsSecretFile(allPaths) || containsSecretFile(execTokens) || secretPatternMatch) {
+    if (secretPatternMatch) {
+      if (bypass.has('secret_files')) {
+        bypassed.add('secret_files')
+      } else {
+        return {
+          tier: 'T2',
+          action: 'ask',
+          reason: 'Executing against secret file requires approval',
+          consequences: {
+            summary: `Executing against secret file`,
+            affectedPaths: allPaths,
+            reversible: true,
+            category: 'secret',
+          },
+        }
+      }
+    }
+    if (containsSecretFile(allPaths, bypass) || containsSecretFile(execTokens, bypass)) {
       return {
         tier: 'T2',
         action: 'ask',
@@ -946,20 +1159,26 @@ export function classifyRisk(
         },
       }
     }
+    recordSecretBypassPaths(allPaths, bypass, bypassed)
+    recordSecretBypassPaths(execTokens, bypass, bypassed)
 
     if (args.elevated === true) {
-      return {
-        tier: 'T2',
-        action: 'ask',
-        reason: IS_WIN
-          ? 'Administrator UAC elevation requires explicit approval'
-          : 'Administrator elevation requires explicit approval',
-        consequences: {
-          summary: `[Admin${IS_WIN ? ' UAC' : ''} Elevation] ${cmd.slice(0, 120)}`,
-          affectedPaths: allPaths,
-          reversible: false,
-          category: 'system',
-        },
+      if (bypass.has('elevated_exec')) {
+        bypassed.add('elevated_exec')
+      } else {
+        return {
+          tier: 'T2',
+          action: 'ask',
+          reason: IS_WIN
+            ? 'Administrator UAC elevation requires explicit approval'
+            : 'Administrator elevation requires explicit approval',
+          consequences: {
+            summary: `[Admin${IS_WIN ? ' UAC' : ''} Elevation] ${cmd.slice(0, 120)}`,
+            affectedPaths: allPaths,
+            reversible: false,
+            category: 'system',
+          },
+        }
       }
     }
 
@@ -973,6 +1192,7 @@ export function classifyRisk(
         reversible: true,
         category: 'exec',
       },
+      ...(bypassed.size > 0 ? { bypassed: [...bypassed] } : {}),
     }
   }
 

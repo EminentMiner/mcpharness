@@ -489,7 +489,10 @@ export class McpHandler {
         const repoGuidance = loadWorkspaceInstructions([cwd, process.cwd()], 2500)
         const globalRules = loadGlobalRules(undefined, GLOBAL_RULES_BUDGET)
         const recentWork = recentWorkLine(this.db)
-        const hostInfo = `OS: ${osLabel()}\nDefaultCwd: ${cwd}\nRoots: ${this.config.roots.join(', ')}\nPolicyMode: ${this.config.policyMode}\n\n${taskModePlaybook}${recentWork ? `\n${recentWork}` : ''}${repoGuidance ? `\n\n${repoGuidance}` : ''}${globalRules ? `\n\n${globalRules}` : ''}`
+        const bypassLine = this.config.policyBypass?.length
+          ? `\nPolicyBypass: ${this.config.policyBypass.join(', ')}`
+          : ''
+        const hostInfo = `OS: ${osLabel()}\nDefaultCwd: ${cwd}\nRoots: ${this.config.roots.join(', ')}\nPolicyMode: ${this.config.policyMode}${bypassLine}\n\n${taskModePlaybook}${recentWork ? `\n${recentWork}` : ''}${repoGuidance ? `\n\n${repoGuidance}` : ''}${globalRules ? `\n\n${globalRules}` : ''}`
         const skillsCatalog = formatSkillsInstructions(this.currentSkills())
         const instructions = skillsCatalog ? `${hostInfo}\n\n${skillsCatalog}` : hostInfo
 
@@ -704,7 +707,9 @@ export class McpHandler {
             if (wsKey) this.leaveCall(wsKey, effectiveSessionId)
             this.inFlightCalls.delete(dedupKey)
           }
-        })().then(shieldToolResult)
+        })().then((res) =>
+          this.config.policyBypass?.includes('secret_masking') ? res : shieldToolResult(res),
+        )
 
         if (idempotencyKey) {
           this.inFlightCalls.set(dedupKey, callPromise)

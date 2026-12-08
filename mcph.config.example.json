@@ -6,5 +6,6 @@
   "adminPort": 7802,
   "fullComputerAccess": false,
   "policyMode": "strict",
+  "policyBypass": [],
   "enableCodeMode": true
 }
