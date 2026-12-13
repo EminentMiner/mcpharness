@@ -9,7 +9,7 @@ import { ensureNativeBinary } from '../native/build.ts'
 import { BrowserManager } from './browser/browser.ts'
 import { makeAgentOwnedPortChecker } from './browser/egress.ts'
 import { CodeModeManager } from './codemode/codemode.ts'
-import { loadConfig } from './config.ts'
+import { detectTailscaleHostnameAsync, loadConfig } from './config.ts'
 import { openDatabase } from './db/db.ts'
 import { recoverOnStartup } from './db/recover.ts'
 import { DesktopSidecar } from './desktop/sidecar.ts'
@@ -173,6 +173,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       adminHandler,
       artifactStore,
       logger,
+      refreshTailscaleHostname: detectTailscaleHostnameAsync,
     })
 
     const ports = await server.start()
@@ -180,11 +181,31 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       `MCP Harness started on public port ${ports.publicPort} and admin port ${ports.adminPort}`,
     )
 
+    let tsPoll: ReturnType<typeof setInterval> | null = null
+    if (!config.tailscaleHostname && !config.allowNoTailscale) {
+      tsPoll = setInterval(() => {
+        void server.refreshTailscaleHost().then((host) => {
+          if (host) {
+            console.log(`Detected Tailscale hostname: ${host}`)
+            if (tsPoll) {
+              clearInterval(tsPoll)
+              tsPoll = null
+            }
+          }
+        })
+      }, 15_000)
+      tsPoll.unref()
+    }
+
     let shuttingDown = false
     const shutdown = async () => {
       if (shuttingDown) return
       shuttingDown = true
 
+      if (tsPoll) {
+        clearInterval(tsPoll)
+        tsPoll = null
+      }
       console.log('Shutting down gracefully...')
       await server.close()
       oauth.close()

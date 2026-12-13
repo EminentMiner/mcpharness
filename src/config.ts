@@ -2,7 +2,7 @@
  * Configuration loader and environment variable expansion for mcph.
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -125,14 +125,28 @@ function parsePolicyBypass(raw: unknown): readonly PolicyBypassFeature[] | undef
   return seen.size > 0 ? [...seen] : undefined
 }
 
-function detectTailscaleHostname(): string | undefined {
-  const tsExe = [
+function findTailscaleExe(): string | undefined {
+  return [
     'C:\\Program Files\\Tailscale\\tailscale.exe',
     '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
     '/opt/homebrew/bin/tailscale',
     '/usr/local/bin/tailscale',
     '/usr/bin/tailscale',
   ].find((p) => (IS_WIN ? p.includes('\\') : !p.includes('\\')) && existsSync(p))
+}
+
+function parseTailscaleDnsName(raw: string): string | undefined {
+  try {
+    const parsed = JSON.parse(raw) as { Self?: { DNSName?: string } }
+    const dns = parsed.Self?.DNSName?.replace(/\.+$/, '').trim().toLowerCase()
+    return dns || undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function detectTailscaleHostname(): string | undefined {
+  const tsExe = findTailscaleExe()
   if (!tsExe) return undefined
   try {
     const out = execFileSync(tsExe, ['status', '--json'], {
@@ -140,12 +154,37 @@ function detectTailscaleHostname(): string | undefined {
       timeout: 2000,
       windowsHide: true,
     })
-    const parsed = JSON.parse(out) as { Self?: { DNSName?: string } }
-    const dns = parsed.Self?.DNSName?.replace(/\.+$/, '').trim()
-    return dns || undefined
+    return parseTailscaleDnsName(out)
   } catch {
     return undefined
   }
+}
+
+export function detectTailscaleHostnameAsync(): Promise<string | undefined> {
+  const tsExe = findTailscaleExe()
+  if (!tsExe) return Promise.resolve(undefined)
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        tsExe,
+        ['status', '--json'],
+        {
+          encoding: 'utf8',
+          timeout: 2000,
+          windowsHide: true,
+        },
+        (err, stdout) => {
+          if (err || typeof stdout !== 'string') {
+            resolve(undefined)
+            return
+          }
+          resolve(parseTailscaleDnsName(stdout))
+        },
+      )
+    } catch {
+      resolve(undefined)
+    }
+  })
 }
 
 /**
@@ -249,7 +288,7 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
   const enableCodeMode = raw.enableCodeMode !== false
   const tailscaleHostname =
     typeof raw.tailscaleHostname === 'string' && raw.tailscaleHostname.trim() !== ''
-      ? raw.tailscaleHostname.trim().replace(/\.+$/, '')
+      ? raw.tailscaleHostname.trim().replace(/\.+$/, '').toLowerCase()
       : detectTailscaleHostname()
 
   return {

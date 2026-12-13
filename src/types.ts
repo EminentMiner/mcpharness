@@ -49,7 +49,7 @@ export interface McphConfig {
   readonly staticClients: readonly StaticClientConfig[]
   readonly allowNoTailscale: boolean
   readonly devHost?: string
-  readonly tailscaleHostname?: string
+  tailscaleHostname?: string
   readonly skillDirs?: readonly string[]
   readonly holdMs: number
   readonly approvalTimeoutMs?: number

@@ -33,6 +33,10 @@ export class HttpHarnessServer {
   private adminHandler: AdminHandler
   private artifactStore?: ArtifactStore
   private logger?: Logger
+  private refreshTailscaleHostname?: () => Promise<string | undefined>
+  private tsRefreshCooldownMs: number
+  private tsRefreshInFlight: Promise<string | undefined> | null = null
+  private lastTsRefreshAt = 0
   private publicServer: Server | null = null
   private adminServer: Server | null = null
   private boundPublicPort = 0
@@ -45,6 +49,8 @@ export class HttpHarnessServer {
     readonly adminHandler: AdminHandler
     readonly artifactStore?: ArtifactStore
     readonly logger?: Logger
+    readonly refreshTailscaleHostname?: () => Promise<string | undefined>
+    readonly tsRefreshCooldownMs?: number
   }) {
     this.config = options.config
     this.oauth = options.oauth
@@ -52,23 +58,60 @@ export class HttpHarnessServer {
     this.adminHandler = options.adminHandler
     this.artifactStore = options.artifactStore
     this.logger = options.logger
+    this.refreshTailscaleHostname = options.refreshTailscaleHostname
+    this.tsRefreshCooldownMs = options.tsRefreshCooldownMs ?? 10_000
+  }
+
+  /**
+   * Lazily re-detect the local Tailscale DNS name if startup happened before Tailscale came online.
+   * Deduplicates concurrent callers and enforces a cooldown so rejected hosts cannot spam subprocesses.
+   */
+  public refreshTailscaleHost(): Promise<string | undefined> {
+    if (this.config.tailscaleHostname) return Promise.resolve(this.config.tailscaleHostname)
+    const refresh = this.refreshTailscaleHostname
+    if (!refresh) return Promise.resolve(undefined)
+    if (this.tsRefreshInFlight) return this.tsRefreshInFlight
+    if (this.lastTsRefreshAt > 0 && Date.now() - this.lastTsRefreshAt < this.tsRefreshCooldownMs) {
+      return Promise.resolve(undefined)
+    }
+    this.lastTsRefreshAt = Date.now()
+    const pending = (async (): Promise<string | undefined> => {
+      try {
+        const raw = await refresh()
+        const host = raw?.trim().replace(/\.+$/, '').toLowerCase() || undefined
+        if (host) {
+          this.config.tailscaleHostname = host
+          this.artifactStore?.setPublicBaseUrl(`https://${host}`)
+          this.logger?.info('tailscale_hostname_detected', { tailscaleHostname: host })
+        }
+        return host
+      } catch {
+        return undefined
+      } finally {
+        this.tsRefreshInFlight = null
+      }
+    })()
+    this.tsRefreshInFlight = pending
+    return pending
   }
 
   /** Exact host:port (no prefix matching) for the ports this process actually bound. */
   private isAllowedHost(hostHeader: string): boolean {
+    const normalized = hostHeader.toLowerCase()
     const port = String(this.boundPublicPort || this.config.publicPort)
-    if (hostHeader === `127.0.0.1:${port}` || hostHeader === `localhost:${port}`) return true
-    const dev = this.config.devHost
-    if (dev && hostHeader === dev) return true
-    const ts = this.config.tailscaleHostname
-    if (ts) return hostHeader === ts || hostHeader === `${ts}:443`
+    if (normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`) return true
+    const dev = this.config.devHost?.toLowerCase()
+    if (dev && normalized === dev) return true
+    const ts = this.config.tailscaleHostname?.toLowerCase()
+    if (ts) return normalized === ts || normalized === `${ts}:443`
     return (
-      this.config.allowNoTailscale === true && /^[a-z0-9.-]+\.ts\.net(:443)?$/i.test(hostHeader)
+      this.config.allowNoTailscale === true && /^[a-z0-9.-]+\.ts\.net(:443)?$/i.test(normalized)
     )
   }
 
   /** Exact configured origins only; no substring matching. */
   private isAllowedOrigin(origin: string): boolean {
+    const normalized = origin.toLowerCase()
     const port = String(this.boundPublicPort || this.config.publicPort)
     const exact = new Set([
       `http://127.0.0.1:${port}`,
@@ -76,18 +119,18 @@ export class HttpHarnessServer {
       'https://gemini.google.com',
       'https://claude.ai',
     ])
-    const dev = this.config.devHost
+    const dev = this.config.devHost?.toLowerCase()
     if (dev) {
       exact.add(`http://${dev}`)
       exact.add(`https://${dev}`)
     }
-    const ts = this.config.tailscaleHostname
+    const ts = this.config.tailscaleHostname?.toLowerCase()
     if (ts) exact.add(`https://${ts}`)
-    if (exact.has(origin)) return true
+    if (exact.has(normalized)) return true
     return (
       !ts &&
       this.config.allowNoTailscale === true &&
-      /^https:\/\/[a-z0-9.-]+\.ts\.net$/i.test(origin)
+      /^https:\/\/[a-z0-9.-]+\.ts\.net$/i.test(normalized)
     )
   }
 
@@ -172,6 +215,43 @@ export class HttpHarnessServer {
 
   private handlePublic(req: IncomingMessage, res: ServerResponse): void {
     const guard = this.validatePublicRequestGuard(req)
+    const hostHeader = req.headers.host ?? ''
+    if (
+      guard.status === 403 &&
+      guard.message === 'Forbidden Host' &&
+      !this.config.tailscaleHostname &&
+      !this.config.allowNoTailscale &&
+      this.refreshTailscaleHostname &&
+      /^[a-z0-9.-]+\.ts\.net(:443)?$/i.test(hostHeader)
+    ) {
+      const finish = () => {
+        try {
+          this.dispatchPublic(req, res)
+        } catch {
+          if (!res.headersSent) {
+            res.writeHead(400, { 'Content-Type': 'text/plain' })
+            res.end('Bad Request')
+          } else {
+            res.end()
+          }
+        }
+      }
+      void this.refreshTailscaleHost().then(finish, finish)
+      return
+    }
+    this.dispatchPublic(req, res, guard)
+  }
+
+  private dispatchPublic(
+    req: IncomingMessage,
+    res: ServerResponse,
+    precomputedGuard?: {
+      readonly status?: number
+      readonly message?: string
+      readonly url?: URL
+    },
+  ): void {
+    const guard = precomputedGuard ?? this.validatePublicRequestGuard(req)
     if (guard.status) {
       res.writeHead(guard.status, { 'Content-Type': 'text/plain' })
       res.end(guard.message ?? 'Error')
