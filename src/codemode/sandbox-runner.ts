@@ -29,6 +29,66 @@ export const DEFAULT_TIMEOUT_MS = 45_000
 export const MAX_TIMEOUT_MS = 120_000
 
 /**
+ * `ui("Window title")` for scripts: act on desktop controls by name instead of tracking shot ids and
+ * refs. Every call reads the window fresh, waits for the control to appear, and throws when the name is
+ * missing or ambiguous rather than guess. Runs inside the sandbox realm on top of tools.look/desktop,
+ * so each step passes the same policy gate. Plain string: no backticks, backslashes or ${}.
+ */
+const UI_HELPER = `
+      const ui = (win) => {
+        const where = /^0x/i.test(win) ? { hwnd: win } : { title_contains: win }
+        const read = async (query) => (await tools.look({ action: 'window', ...where, query, max_dim: 128 })).data
+        const list = (els) => els.slice(0, 12).map((e) => e.ref + ' ' + e.role + ' "' + e.name + '"').join(', ')
+        const matches = (shot, name, o) => {
+          const want = name.toLowerCase()
+          const byRole = shot.elements.filter((e) => !o.role || e.role.toLowerCase() === o.role.toLowerCase())
+          const exact = byRole.filter((e) => e.name.toLowerCase() === want)
+          const near = exact.length ? exact : byRole.filter((e) => e.name.toLowerCase().includes(want))
+          // A field and the label beside it usually share a name; the label is never the target.
+          const controls = near.filter((e) => e.role !== 'Text')
+          return controls.length ? controls : near
+        }
+        const one = async (name, o = {}) => {
+          const until = Date.now() + (o.timeout_ms ?? 3000)
+          for (;;) {
+            let shot, missing
+            try {
+              shot = await read(name)
+            } catch (err) {
+              if (err.code !== 'WINDOW_NOT_FOUND') throw err
+              missing = err
+            }
+            const found = shot ? matches(shot, name, o) : []
+            const enough = found.length === 1 || (o.seen && found.length > 0 && found[0].role === 'Text')
+            if (o.nth !== undefined ? found[o.nth] : enough) {
+              return { shot, el: found[o.nth ?? 0] }
+            }
+            if (found.length > 1 && o.nth === undefined) {
+              throw new Error('ui: "' + name + '" matches ' + found.length + ' controls; pass role or nth: ' + list(found))
+            }
+            if (Date.now() >= until) {
+              if (missing) throw missing
+              const all = (await read()).elements
+              throw new Error('ui: no control "' + name + '"' + (o.role ? ' with role ' + o.role : '') + ' in "' + win + '". Controls there: ' + list(all))
+            }
+            await sleep(250)
+          }
+        }
+        const act = async (action, name, o, extra) => {
+          const { shot, el } = await one(name, o)
+          return (await tools.desktop({ action, shot_id: shot.shotId, ref: el.ref, ...extra })).text
+        }
+        return Object.freeze({
+          find: async (query) => (await read(query)).elements,
+          wait: async (name, o) => (await one(name, { timeout_ms: 10000, ...o, seen: true })).el,
+          click: (name, o) => act(o?.mouse ? 'click' : 'uia_invoke', name, o),
+          set: (name, value, o) => act('uia_set_value', name, o, { value: String(value) }),
+        })
+      }
+      globalThis.ui = ui
+`
+
+/**
  * Passes RPC data across the VM boundary as strings.
  * Keeps result fields readable both at the top level and under data.
  * Reading any result field except text counts as handling a failure.
@@ -137,7 +197,9 @@ rl.on('line', async (line) => {
       globalThis.console = Object.freeze({ log, info: log, warn: log, error: log, debug: log })
       globalThis.tools = tools
       globalThis.codemode = tools
-      globalThis.sleep = (ms) => new Promise((resolve) => sleepBridge(Number(ms) || 0, resolve))
+      const sleep = (ms) => new Promise((resolve) => sleepBridge(Number(ms) || 0, resolve))
+      globalThis.sleep = sleep
+${UI_HELPER}
       Object.freeze(tools)
       return () => [...failed].filter((id) => !inspected.has(id))
     })\`)

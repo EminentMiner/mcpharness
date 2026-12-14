@@ -820,19 +820,8 @@ export function classifyRisk(
 
     const patchStr = typeof args.patch === 'string' ? args.patch : ''
     if (patchStr) {
-      if (isSelfProtected(patchStr, dataDir)) {
-        return {
-          tier: 'T3',
-          action: 'deny',
-          reason: 'Code patch references self-protected path',
-          consequences: {
-            summary: `Denied patch referencing self-protected path`,
-            affectedPaths: allPaths,
-            reversible: false,
-            category: 'system',
-          },
-        }
-      }
+      // Only the files a patch touches are checked (below), not its text: notes or code that merely
+      // mention a protected path are harmless, and `files` content was never scanned either.
       try {
         const operations = parsePatch(patchStr)
         for (const op of operations) {

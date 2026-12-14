@@ -243,12 +243,16 @@ export function createBrowserTool(manager: BrowserManager): ToolDefinition {
         const ref = args.ref as string | undefined
         const selector = args.selector as string | undefined
         const shot = await manager.screenshot({ fullPage, format, ref, selector, tabId })
+        // The image may be scaled down or start elsewhere than the viewport, so say how to aim from it.
+        const axis = (name: string, origin: number): string =>
+          `${name} = image_${name}${shot.cssPerPixel.toFixed(3) === '1.000' ? '' : ` * ${shot.cssPerPixel.toFixed(3)}`}${origin === 0 ? '' : origin > 0 ? ` + ${origin}` : ` - ${-origin}`}`
+        const coords = `coords for browser x/y (CSS px): ${axis('x', shot.cssOrigin.x)}, ${axis('y', shot.cssOrigin.y)}`
         const what = ref || selector ? ` of ${ref || selector}` : fullPage ? ' (full page)' : ''
         return {
           content: [
             {
               type: 'text',
-              text: `Screenshot${what} captured (${shot.width}x${shot.height} ${shot.mimeType}, ${Math.round(shot.data.length / 1024)}KB)`,
+              text: `Screenshot${what} captured (${shot.width}x${shot.height} ${shot.mimeType}, ${Math.round(shot.data.length / 1024)}KB). ${coords}`,
             },
             { type: 'image', mimeType: shot.mimeType, data: shot.data.toString('base64') },
           ],

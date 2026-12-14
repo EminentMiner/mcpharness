@@ -37,6 +37,7 @@ namespace McpDesk
         public string DataBase64 { get; set; }
         public int RedactedCount { get; set; }
         public bool UiaTimedOut { get; set; }
+        public int ElementsTotal { get; set; }
         public List<object> Elements { get; set; }
         public string WindowTitle { get; set; }
         public string Hwnd { get; set; }
@@ -180,9 +181,26 @@ namespace McpDesk
         public static bool IsProtectedHwnd(IntPtr hWnd)
         {
             if (hWnd == IntPtr.Zero) return false;
+            string procName;
+            string title;
+            ReadWindowIdentity(hWnd, out procName, out title);
+            return IsProtectedWindow(procName, title);
+        }
+
+        public static string DescribeWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return "nothing (off screen)";
+            string procName;
+            string title;
+            ReadWindowIdentity(hWnd, out procName, out title);
+            return "\"" + title + "\" (" + procName + ", hwnd 0x" + hWnd.ToInt64().ToString("X") + ")";
+        }
+
+        private static void ReadWindowIdentity(IntPtr hWnd, out string procName, out string title)
+        {
             uint pid = 0;
             GetWindowThreadProcessId(hWnd, out pid);
-            string procName = "";
+            procName = "";
             if (pid != 0)
             {
                 try
@@ -191,7 +209,7 @@ namespace McpDesk
                 }
                 catch (Exception) { }
             }
-            string title = "";
+            title = "";
             try
             {
                 int tLen = GetWindowTextLength(hWnd);
@@ -203,7 +221,6 @@ namespace McpDesk
                 }
             }
             catch (Exception) { }
-            return IsProtectedWindow(procName, title);
         }
 
         public static CaptureResult CaptureScreenOrWindow(Dictionary<string, object> p)
@@ -522,7 +539,10 @@ namespace McpDesk
                 base64Data = Convert.ToBase64String(bytes);
             }
 
+            UiaSnapshot.RegisterShot(shotId, targetHwnd, originX, originY, rawWidth, rawHeight);
+
             List<object> uiaElements = new List<object>();
+            int uiaTotal = 0;
             bool uiaTimedOut = false;
 
             if (includeUia)
@@ -533,11 +553,17 @@ namespace McpDesk
                     uiaHwnd = GetForegroundWindow();
                 }
 
+                // Its pixels are blacked out above; its control names and values must not leak either.
+                bool readable = uiaHwnd != IntPtr.Zero && !IsProtectedHwnd(uiaHwnd);
                 try
                 {
-                    UiaSnapshotResult uiaRes = UiaSnapshot.CaptureSnapshot(shotId, uiaHwnd, originX, originY, rawWidth, rawHeight);
-                    uiaElements = uiaRes.Elements;
-                    uiaTimedOut = uiaRes.TimedOut;
+                    if (readable)
+                    {
+                        UiaSnapshotResult uiaRes = UiaSnapshot.CaptureSnapshot(shotId, uiaHwnd, p.GetString("query", ""));
+                        uiaElements = uiaRes.Elements;
+                        uiaTotal = uiaRes.Total;
+                        uiaTimedOut = uiaRes.TimedOut;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -562,6 +588,7 @@ namespace McpDesk
             res.DataBase64 = base64Data;
             res.RedactedCount = redactedCount;
             res.UiaTimedOut = uiaTimedOut;
+            res.ElementsTotal = uiaTotal;
             res.Elements = uiaElements;
             res.WindowTitle = capturedWindowTitle;
             res.Hwnd = capturedHwnd;

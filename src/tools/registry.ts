@@ -5,6 +5,7 @@
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import type { JobManager } from '../jobs/jobs.ts'
+import { KeepAwake } from '../keep-awake.ts'
 import type { PolicyGate } from '../policy/gate.ts'
 import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 import { createCodePatchTool } from './code_patch.ts'
@@ -29,10 +30,17 @@ export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>()
   private readonly gate: PolicyGate
   private readonly db: HarnessDb
+  private readonly keepAwake: KeepAwake | undefined
 
   constructor(options: ToolRegistryOptions) {
     this.gate = options.gate
     this.db = options.db
+    if (options.config.keepAwake) {
+      this.keepAwake = new KeepAwake({
+        jobwrapPath: () => options.jobs.getJobwrapPath(),
+        isWorking: () => options.jobs.hasUnfinishedCommand(),
+      })
+    }
 
     const queryTool = createCodeQueryTool({
       roots: options.config.roots,
@@ -40,6 +48,7 @@ export class ToolRegistry {
       dataDir: options.config.dataDir,
       db: options.db,
       policyBypass: options.config.policyBypass,
+      jobs: options.jobs,
     })
     const patchTool = createCodePatchTool({
       roots: options.config.roots,
@@ -103,6 +112,7 @@ export class ToolRegistry {
    * Call a registered tool by name with raw arguments, validating schema and dispatching through policy gate.
    */
   async callTool(name: string, rawArgs: unknown, ctx: ToolContext): Promise<ToolResult> {
+    this.keepAwake?.touch()
     const tool = this.tools.get(name)
     if (!tool) {
       const registeredNames = Array.from(this.tools.keys()).sort().join(', ')

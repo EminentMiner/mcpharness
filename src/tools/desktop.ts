@@ -77,7 +77,7 @@ export function createDesktopTool(
     name: 'desktop',
     title: 'Desktop Mouse, Keyboard & UIA Input',
     description:
-      'Perform mouse clicks, dragging, typing, hotkeys, scrolling, or UIA element interactions.',
+      'Control apps on this PC. Prefer uia_invoke (clicks/selects/expands a ref) and uia_set_value: they work on covered windows without the mouse. click/drag/scroll on a look(window) shot bring it to the front; type/hotkey go to whatever is in front, so pass expected_hwnd. For several steps use ui() in execute_code.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -140,15 +140,16 @@ export function createDesktopTool(
         keys: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Keys for action=hotkey',
+          description: 'Keys for action=hotkey, one per item, e.g. ["ctrl","s"]',
         },
         delta_x: {
           type: 'number',
-          description: 'Scroll delta X for action=scroll',
+          description: 'Scroll notches, positive = right',
         },
         delta_y: {
           type: 'number',
-          description: 'Scroll delta Y for action=scroll',
+          description:
+            'Scroll notches, positive = up. Aim with x/y or ref, else it scrolls under the cursor',
         },
         value: {
           type: 'string',
@@ -156,7 +157,7 @@ export function createDesktopTool(
         },
         expected_hwnd: {
           type: 'string',
-          description: 'Expected window handle verification',
+          description: 'Refuse unless this window is in front (uia_*: unless it owns the ref)',
         },
       },
       required: ['action'],
@@ -262,7 +263,15 @@ export function createDesktopTool(
             {
               type: 'text',
               text: `Successfully executed UIA action '${action}' on ref '${ref}' (shot: ${shotId})${
-                res.state ? ` [state: ${res.state}]` : ''
+                res.state
+                  ? ` [state: ${res.state}]`
+                  : res.performed && action === 'uia_invoke'
+                    ? ` [performed: ${res.performed}]`
+                    : ''
+              }${
+                res.stillRunning
+                  ? '. The app is still handling it after 3s, which usually means it opened a dialog: call look(action="windows") to find it.'
+                  : ''
               }`,
             },
           ],
@@ -361,7 +370,7 @@ export function createDesktopTool(
         content: [
           {
             type: 'text',
-            text: `Successfully executed pointer action '${action}'${posInfo}`,
+            text: `Successfully executed pointer action '${action}'${posInfo}${res.activated ? ' (brought the window to the front first)' : ''}`,
           },
         ],
         structuredContent: res,

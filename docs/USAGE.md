@@ -20,7 +20,7 @@ Keep the dashboard open for requests that could modify files, launch jobs, drive
 
 ## Terminal, checks, and background jobs
 
-`exec` runs PowerShell commands by default. An assistant can run checks concurrently, start a development server, read later output from a background job, and stop jobs it started. Long output can be read in pages when you need more context. It can also send input to a command started with its input stream open.
+`exec` runs PowerShell commands by default. An assistant can run checks concurrently, start a development server, read later output from a background job, and stop jobs it started. Long output can be read in pages when you need more context. It can also send input to a command started with its input stream open. If a command leaves another program running behind it, the result names the program that was stopped. Background jobs can also be followed with the read-only `code_query` tool, so clients that ask before each `exec` call don't need to ask for that.
 
 > Run the project’s lint and typecheck commands. Give me the result of each check and show the first useful error for any failure.
 
@@ -29,6 +29,8 @@ Keep the dashboard open for requests that could modify files, launch jobs, drive
 Use the **browser** tool for websites, including local development pages. It opens Chrome in a dedicated profile. Your assistant can navigate tabs, inspect page elements, click or type, resize the viewport, take screenshots, and read console errors and failed requests.
 
 Use **look** for screenshots and a list of open windows on Windows, macOS, and Linux, plus Windows accessibility controls. Use **desktop** when the task calls for input in a Windows app (interactive `desktop` input is Windows-only). It supports mouse, keyboard, scrolling, and interaction with Windows accessibility controls where the app exposes them. Some controls or screens may be unavailable because of Windows access restrictions.
+
+On Windows, `look` lists each control's name, current value and state, hides password values, and can filter by text with `query`. Prefer control actions over mouse clicks: they work while the window is covered. A mouse click aimed at a window brings it to the front first, and is refused if something else still covers that spot.
 
 > Open my local app when it’s ready. Check the homepage at desktop and mobile widths, capture both views, and tell me whether the console reports errors.
 
@@ -49,7 +51,7 @@ mcpharness can load workspace instructions and discover `SKILL.md` files. Set up
 - **Artifacts.** Use `artifact` to request temporary upload or download links for files such as logs, screenshots, or build output. File contents travel directly through the link. Treat the link as private while it works, and use the route supplied by the connected MCP client or proxy. In ChatGPT, files from its sandbox are passed to `artifact` directly and mcpharness saves them, so no upload link is needed.
 - **Finishing work.** Before its final answer, the client can call `workflow` with `finish`. It reports steps still open and commands whose last run failed, so the model keeps working instead of stopping early.
 - **Secrets stay on the PC.** API keys, tokens, private keys and secret settings in tool results are replaced with a marker such as `[OpenAI key hidden by mcph]` before they reach the chat. Your files keep the real values.
-- **Code Mode.** Enabled by default. The client can group tool calls in a short JavaScript or TypeScript script. This helps Gemini gather several results and return a concise summary. The same policy checks and approvals apply to the underlying calls.
+- **Code Mode.** Enabled by default. The client can group tool calls in a short JavaScript or TypeScript script. This helps Gemini gather several results and return a concise summary. The same policy checks and approvals apply to the underlying calls. Scripts can also work through a desktop app by its visible labels, for example `const app = ui('Invoice'); await app.set('Customer', 'Acme'); await app.click('Save'); await app.wait('Saved')`.
 
 ## Work while your PC is offline
 

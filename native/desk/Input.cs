@@ -25,6 +25,7 @@ namespace McpDesk
         private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
 
         private const uint KEYEVENTF_KEYDOWN = 0x0000;
+        private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_UNICODE = 0x0004;
 
@@ -32,7 +33,10 @@ namespace McpDesk
         private const int SM_YVIRTUALSCREEN = 77;
         private const int SM_CXVIRTUALSCREEN = 78;
         private const int SM_CYVIRTUALSCREEN = 79;
+        private const uint GA_ROOT = 2;
         private const uint GA_ROOTOWNER = 3;
+        private const uint GW_OWNER = 4;
+        private const ushort VK_NONAME = 0xFC;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct POINT
@@ -46,6 +50,15 @@ namespace McpDesk
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hwnd, uint uCmd);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern short VkKeyScanW(char ch);
 
         [DllImport("user32.dll")]
         private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
@@ -174,6 +187,19 @@ namespace McpDesk
             CloseHandle(hProc);
         }
 
+        /// <summary>Parses a decimal or 0x-prefixed window handle; zero when none was given.</summary>
+        public static IntPtr ParseHwnd(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return IntPtr.Zero;
+            long v;
+            bool hex = s.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+            bool ok = hex
+                ? long.TryParse(s.Substring(2), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out v)
+                : long.TryParse(s, out v);
+            if (!ok) throw new DeskException("INVALID_ARGS", "Invalid window handle: " + s);
+            return new IntPtr(v);
+        }
+
         public static void VerifySafety(IntPtr targetHwnd, string expectedHwnd)
         {
             if (IsSecureDesktop())
@@ -181,26 +207,10 @@ namespace McpDesk
                 throw new DeskException("E_SECURE_DESKTOP", "Action blocked: secure desktop active.");
             }
 
-            if (!string.IsNullOrEmpty(expectedHwnd))
+            IntPtr exp = ParseHwnd(expectedHwnd);
+            if (exp != IntPtr.Zero && GetForegroundWindow() != exp)
             {
-                IntPtr exp = IntPtr.Zero;
-                try
-                {
-                    if (expectedHwnd.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                    {
-                        exp = new IntPtr(Convert.ToInt64(expectedHwnd.Substring(2), 16));
-                    }
-                    else
-                    {
-                        exp = new IntPtr(Convert.ToInt64(expectedHwnd));
-                    }
-                }
-                catch (Exception) { }
-
-                if (exp != IntPtr.Zero && GetForegroundWindow() != exp)
-                {
-                    throw new DeskException("FOCUS_STOLEN", "Foreground window has changed.");
-                }
+                throw new DeskException("FOCUS_STOLEN", "Foreground window has changed.");
             }
 
             if (Capture.IsProtectedHwnd(GetForegroundWindow()))
@@ -223,6 +233,54 @@ namespace McpDesk
             {
                 throw new DeskException("APPROVAL_DENIED", "Input refused: target coordinate hits a protected window.");
             }
+        }
+
+        private static bool BelongsTo(IntPtr hit, IntPtr target, bool allowOwned)
+        {
+            IntPtr w = GetAncestor(hit, GA_ROOT);
+            while (w != IntPtr.Zero)
+            {
+                if (w == target) return true;
+                if (!allowOwned) return false;
+                w = GetWindow(w, GW_OWNER);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// A window capture shows the window even when another one covers it, but a real click goes to
+        /// whatever is on top. Brings the target forward if needed; refuses when something still covers the
+        /// point (its own modal dialog, an always-on-top window) rather than click the wrong window.
+        /// Returns true when the window had to be brought forward.
+        /// </summary>
+        private static bool EnsureReachable(Dictionary<string, object> p, int px, int py)
+        {
+            string shotId = p.GetString("shotId", "");
+            if (string.IsNullOrEmpty(shotId)) return false;
+            string refId = p.GetString("ref", "");
+            bool byRef = !string.IsNullOrEmpty(refId);
+            IntPtr target = byRef ? UiaSnapshot.GetElement(shotId, refId).Hwnd : UiaSnapshot.GetShot(shotId).WindowHwnd;
+            if (target == IntPtr.Zero) return false; // full-screen shot: the caller aims at the screen itself
+            target = GetAncestor(target, GA_ROOT);
+
+            POINT pt;
+            pt.X = px;
+            pt.Y = py;
+            // UIA lists a window's own dialogs and popups under it, so a ref may sit in one of those.
+            if (BelongsTo(WindowFromPoint(pt), target, byRef)) return false;
+
+            // Windows only lets the process that made the last input change the foreground window.
+            List<INPUT> nudge = new List<INPUT>();
+            AddKeyStroke(nudge, VK_NONAME);
+            SendInputBatch(nudge);
+            SetForegroundWindow(target);
+            for (int waited = 0; waited < 600; waited += 30)
+            {
+                Thread.Sleep(30);
+                if (BelongsTo(WindowFromPoint(pt), target, byRef)) return true;
+            }
+            IntPtr blocker = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            throw new DeskException("WINDOW_OCCLUDED", "Nothing was clicked: that point is covered by " + Capture.DescribeWindow(blocker) + ".");
         }
 
         private static void GetVirtualScreenMetrics(out int vx, out int vy, out int vw, out int vh)
@@ -260,6 +318,7 @@ namespace McpDesk
             public int ScreenX;
             public int ScreenY;
             public bool DryRun;
+            public bool Activated;
             public List<object> Vks = new List<object>();
         }
 
@@ -278,24 +337,10 @@ namespace McpDesk
                 {
                     throw new DeskException("INVALID_ARGS", "shotId required when using ref.");
                 }
-                DesktopElementMark mark;
-                if (!UiaSnapshot.TryGetMark(shotId, refId, out mark))
-                {
-                    throw new DeskException("REF_STALE", "Unknown ref '" + refId + "' in shot " + shotId);
-                }
-                double normCx = mark.X + (mark.Width / 2.0);
-                double normCy = mark.Y + (mark.Height / 2.0);
-                int ox, oy, rw, rh;
-                if (UiaSnapshot.TryGetShotBounds(shotId, out ox, out oy, out rw, out rh) && rw > 0 && rh > 0)
-                {
-                    px = ox + (int)Math.Round((normCx * rw) / 1000.0);
-                    py = oy + (int)Math.Round((normCy * rh) / 1000.0);
-                }
-                else
-                {
-                    px = vx + (int)Math.Round((normCx * vw) / 1000.0);
-                    py = vy + (int)Math.Round((normCy * vh) / 1000.0);
-                }
+                DesktopElementMark mark = UiaSnapshot.GetElement(shotId, refId).Mark;
+                ShotCacheEntry shot = UiaSnapshot.GetShot(shotId);
+                px = shot.OriginX + (int)Math.Round(((mark.X + (mark.Width / 2.0)) * shot.RawWidth) / 1000.0);
+                py = shot.OriginY + (int)Math.Round(((mark.Y + (mark.Height / 2.0)) * shot.RawHeight) / 1000.0);
                 return;
             }
             int normX = p.GetInt("x", -1);
@@ -305,13 +350,10 @@ namespace McpDesk
             {
                 if (!string.IsNullOrEmpty(shotId))
                 {
-                    int ox = 0, oy = 0, rw = vw, rh = vh;
-                    if (UiaSnapshot.TryGetShotBounds(shotId, out ox, out oy, out rw, out rh))
-                    {
-                        px = ox + (int)((normX * rw) / 1000.0);
-                        py = oy + (int)((normY * rh) / 1000.0);
-                        return;
-                    }
+                    ShotCacheEntry shot = UiaSnapshot.GetShot(shotId);
+                    px = shot.OriginX + (int)((normX * shot.RawWidth) / 1000.0);
+                    py = shot.OriginY + (int)((normY * shot.RawHeight) / 1000.0);
+                    return;
                 }
 
                 if (normX <= 1000 && normY <= 1000 && (normX < vw || normY < vh))
@@ -399,6 +441,7 @@ namespace McpDesk
 
                 if (!dryRun)
                 {
+                    if (action != "move") result.Activated = EnsureReachable(p, px, py);
                     AssertPointNotProtected(px, py);
                     SendInputBatch(inputs);
                 }
@@ -458,6 +501,7 @@ namespace McpDesk
 
                 if (!dryRun)
                 {
+                    result.Activated = EnsureReachable(pFrom, fromX, fromY);
                     AssertPointNotProtected(fromX, fromY);
                     AssertPointNotProtected(toX, toY);
                     SendInputBatch(inputs);
@@ -520,13 +564,16 @@ namespace McpDesk
                 List<ushort> vks = new List<ushort>();
                 foreach (string part in parts)
                 {
-                    ushort vk = ParseKeyName(part.Trim());
-                    if (vk != 0)
+                    bool needsShift;
+                    ushort vk = ParseKeyName(part.Trim(), out needsShift);
+                    if (vk == 0)
                     {
-                        vks.Add(vk);
-                        result.Vks.Add((int)vk);
+                        throw new DeskException("INVALID_ARGS", "Unknown key '" + part + "'; nothing was pressed. Pass each key as its own item, e.g. [\"ctrl\",\"s\"].");
                     }
+                    if (needsShift && !vks.Contains(0x10)) vks.Add(0x10);
+                    vks.Add(vk);
                 }
+                foreach (ushort vk in vks) result.Vks.Add((int)vk);
 
                 if (vks.Count == 0)
                 {
@@ -539,7 +586,7 @@ namespace McpDesk
                     INPUT down = new INPUT();
                     down.type = INPUT_KEYBOARD;
                     down.data.ki.wVk = vk;
-                    down.data.ki.dwFlags = KEYEVENTF_KEYDOWN;
+                    down.data.ki.dwFlags = KEYEVENTF_KEYDOWN | ExtendedFlag(vk);
                     inputs.Add(down);
                 }
 
@@ -548,7 +595,7 @@ namespace McpDesk
                     INPUT up = new INPUT();
                     up.type = INPUT_KEYBOARD;
                     up.data.ki.wVk = vks[i];
-                    up.data.ki.dwFlags = KEYEVENTF_KEYUP;
+                    up.data.ki.dwFlags = KEYEVENTF_KEYUP | ExtendedFlag(vks[i]);
                     inputs.Add(up);
                 }
 
@@ -560,6 +607,23 @@ namespace McpDesk
                 int deltaY = p.GetInt("deltaY", 0);
                 int deltaX = p.GetInt("deltaX", 0);
                 List<INPUT> inputs = new List<INPUT>();
+
+                // The wheel goes to the window under the cursor, so aim first when given a target.
+                if (!string.IsNullOrEmpty(p.GetString("ref", "")) || (p.GetInt("x", -1) >= 0 && p.GetInt("y", -1) >= 0))
+                {
+                    int px, py, absX, absY;
+                    ResolvePixel(p, out px, out py);
+                    AbsCoords(px, py, out absX, out absY);
+                    result.ScreenX = px;
+                    result.ScreenY = py;
+                    if (!dryRun) result.Activated = EnsureReachable(p, px, py);
+                    INPUT aim = new INPUT();
+                    aim.type = INPUT_MOUSE;
+                    aim.data.mi.dx = absX;
+                    aim.data.mi.dy = absY;
+                    aim.data.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                    inputs.Add(aim);
+                }
 
                 if (deltaY != 0)
                 {
@@ -590,6 +654,16 @@ namespace McpDesk
             }
         }
 
+        /// <summary>
+        /// Arrows, Home/End, PgUp/PgDn, Insert, Delete, PrintScreen, Win and Menu. Without this flag Windows
+        /// reads them as their numpad twins and lifts a held Shift, so shift+left moves instead of selecting.
+        /// </summary>
+        private static uint ExtendedFlag(ushort vk)
+        {
+            bool extended = (vk >= 0x21 && vk <= 0x28) || (vk >= 0x2C && vk <= 0x2E) || vk == 0x5B || vk == 0x5D;
+            return extended ? KEYEVENTF_EXTENDEDKEY : 0;
+        }
+
         private static void AddKeyStroke(List<INPUT> inputs, ushort vk)
         {
             INPUT down = new INPUT();
@@ -605,9 +679,14 @@ namespace McpDesk
             inputs.Add(up);
         }
 
-        private static ushort ParseKeyName(string name)
+        private static ushort ParseKeyName(string name, out bool needsShift)
         {
+            needsShift = false;
             string n = name.ToLowerInvariant();
+            if (n == "insert" || n == "ins") return 0x2D;
+            if (n == "printscreen" || n == "prtsc") return 0x2C;
+            if (n == "capslock") return 0x14;
+            if (n == "menu" || n == "apps" || n == "contextmenu") return 0x5D;
             if (n == "ctrl" || n == "control") return 0x11;
             if (n == "alt") return 0x12;
             if (n == "shift") return 0x10;
@@ -631,6 +710,13 @@ namespace McpDesk
                 char c = char.ToUpperInvariant(n[0]);
                 if (c >= 'A' && c <= 'Z') return (ushort)c;
                 if (c >= '0' && c <= '9') return (ushort)c;
+                // Punctuation sits on different keys per keyboard layout.
+                short scan = VkKeyScanW(n[0]);
+                if (scan != -1)
+                {
+                    needsShift = (scan & 0x100) != 0;
+                    return (ushort)(scan & 0xFF);
+                }
             }
             if (n.StartsWith("f") && n.Length <= 3)
             {

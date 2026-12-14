@@ -51,6 +51,11 @@ export function createLookTool(sidecar: DesktopSidecar): ToolDefinition {
           type: 'boolean',
           description: 'Whether to include UIA element hierarchy/annotations (default true)',
         },
+        query: {
+          type: 'string',
+          description:
+            'List only controls and plain text labels containing this (name, role or value)',
+        },
         include_minimized: {
           type: 'boolean',
           description: 'Whether to include minimized windows for action=windows (default false)',
@@ -132,6 +137,7 @@ export function createLookTool(sidecar: DesktopSidecar): ToolDefinition {
         const maxDim = typeof args.max_dim === 'number' ? args.max_dim : 1280
         const format = args.format === 'png' ? 'png' : 'jpeg'
         const includeUia = args.include_uia !== false
+        const query = typeof args.query === 'string' && args.query !== '' ? args.query : undefined
 
         const capture = await sidecar.capture({
           action,
@@ -141,14 +147,24 @@ export function createLookTool(sidecar: DesktopSidecar): ToolDefinition {
           maxDim,
           format,
           includeUia,
+          query,
         })
 
         const elementLines = capture.elements.map(
           (el) =>
-            `${el.ref} | ${el.role} | "${el.name}" | [${el.x},${el.y},${el.width},${el.height}] | [${el.patterns.join(
-              ', ',
-            )}]`,
+            `${el.ref} | ${el.role} | "${el.name}"${
+              el.value !== undefined && el.value !== el.name ? ` = "${el.value}"` : ''
+            } | [${el.x},${el.y},${el.width},${el.height}] | [${el.patterns.join(', ')}]${
+              el.state?.length ? ` | ${el.state.join(', ')}` : ''
+            }`,
         )
+        const unlisted = capture.elementsTotal - capture.elements.length
+        if (unlisted > 0) {
+          elementLines.push(`(+${unlisted} more not listed; narrow with query="<text>")`)
+        }
+        if (capture.uiaTimedOut) {
+          elementLines.push('(this window was slow to answer, so controls may be missing)')
+        }
 
         const summary = [
           `shot_id: ${capture.shotId}`,
@@ -157,7 +173,8 @@ export function createLookTool(sidecar: DesktopSidecar): ToolDefinition {
           `size: ${capture.width}x${capture.height} (raw: ${capture.rawWidth}x${capture.rawHeight})`,
           `origin: [${capture.originX}, ${capture.originY}], scale: ${capture.scale}`,
           `redacted: ${capture.redactedCount}, uiaTimedOut: ${Boolean(capture.uiaTimedOut)}`,
-          `elements (${capture.elements.length}):`,
+          'coords: desktop x/y are 0-1000 across this image, not pixels; pass this shot_id with them',
+          `elements (${capture.elements.length}${query ? ` matching "${query}"` : ''}):`,
           ...elementLines,
         ].join('\n')
 
@@ -176,6 +193,7 @@ export function createLookTool(sidecar: DesktopSidecar): ToolDefinition {
           redactedCount: capture.redactedCount,
           uiaTimedOut: capture.uiaTimedOut,
           elements: capture.elements,
+          elementsTotal: capture.elementsTotal,
         }
 
         return {

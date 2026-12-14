@@ -145,6 +145,7 @@ namespace McpDesk
                         res["hwnd"] = cr.Hwnd ?? "";
                         res["redactedCount"] = cr.RedactedCount;
                         res["uiaTimedOut"] = cr.UiaTimedOut;
+                        res["elementsTotal"] = cr.ElementsTotal;
                         res["elements"] = cr.Elements;
 
                         resp["ok"] = true;
@@ -159,6 +160,7 @@ namespace McpDesk
                         res["action"] = p.GetString("action", "");
                         res["screenX"] = ir.ScreenX;
                         res["screenY"] = ir.ScreenY;
+                        res["activated"] = ir.Activated;
                         if (ir.DryRun)
                         {
                             res["dryRun"] = true;
@@ -175,13 +177,15 @@ namespace McpDesk
                         string val = p.GetString("value", "");
                         string expectedHwnd = p.GetString("expectedHwnd", "");
 
-                        string actionRes = UiaSnapshot.ExecuteUiaAction(action, shotId, refId, val, expectedHwnd);
+                        bool stillRunning;
+                        string actionRes = UiaSnapshot.ExecuteUiaAction(action, shotId, refId, val, expectedHwnd, out stillRunning);
                         Dictionary<string, object> res = new Dictionary<string, object>();
                         res["ok"] = true;
                         res["action"] = action;
                         res["ref"] = refId;
                         res["actionResult"] = actionRes;
-                        if (action == "toggle")
+                        res["stillRunning"] = stillRunning;
+                        if (action == "toggle" && !stillRunning)
                         {
                             res["state"] = actionRes;
                         }

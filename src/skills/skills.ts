@@ -11,6 +11,8 @@ export interface SkillEntry {
   readonly name: string
   readonly description: string
   readonly sourcePath: string
+  /** Shipped with the current project (.agents/skills) rather than installed for the user. */
+  readonly workspace?: boolean
 }
 
 function parseYamlFrontmatter(content: string): {
@@ -160,7 +162,11 @@ export function discoverSkills(extraDirs?: readonly string[], cwd?: string): rea
     }
   }
 
-  return results
+  return results.map((s) =>
+    workspaceSkillsDir && foldPath(s.sourcePath).startsWith(foldPath(workspaceSkillsDir))
+      ? { ...s, workspace: true }
+      : s,
+  )
 }
 
 const FEATURED_SKILL_LIMIT = 15
@@ -301,12 +307,20 @@ function searchTokens(text: string): string[] {
 /**
  * Ranks keyword overlap using term rarity and extra weight for skill names.
  * Requires a match above the score floor and drops weak matches relative to the best result.
+ * The project's own skills count for more and are never dropped for being weaker than a general one:
+ * someone put them there for this work.
  */
 export function searchSkills(
   skills: readonly SkillEntry[],
   query: string,
   limit = 8,
-): Array<{ name: string; description: string; score: number }> {
+): Array<{
+  name: string
+  description: string
+  score: number
+  matched: string[]
+  scope?: 'workspace'
+}> {
   const lower = query.toLowerCase()
   const queryTerms = new Set(searchTokens(query))
   for (const [pattern, extra] of SEARCH_SYNONYMS) {
@@ -331,19 +345,24 @@ export function searchSkills(
   return docs
     .map(({ skill, nameTerms, descTerms }) => {
       let score = 0
+      const matched: string[] = []
       for (const term of queryTerms) {
-        if (nameTerms.has(term)) score += 3 * idf(term)
-        else if (descTerms.has(term)) score += idf(term)
+        if (!nameTerms.has(term) && !descTerms.has(term)) continue
+        score += (nameTerms.has(term) ? 3 : 1) * idf(term)
+        matched.push(term)
       }
+      if (skill.workspace) score *= 1.5
       return {
         name: skill.name,
         description: shortSkillDescription120(skill.description),
         score: Math.round(score * 100) / 100,
+        matched,
+        ...(skill.workspace ? { scope: 'workspace' as const } : {}),
       }
     })
     .filter((r) => r.score >= minScore)
     .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
-    .filter((r, _i, all) => r.score >= 0.5 * (all[0]?.score ?? 0))
+    .filter((r, _i, all) => r.scope === 'workspace' || r.score >= 0.5 * (all[0]?.score ?? 0))
     .slice(0, Math.max(0, limit))
 }
 

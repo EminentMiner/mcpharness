@@ -136,6 +136,9 @@ export const CODEMODE_ALIAS_MAP: ReadonlyMap<string, CodeModeAlias> = new Map(
   CODEMODE_ALIASES.map((a) => [a.name, a]),
 )
 
+const UI_DECL =
+  '/** Desktop controls by visible name, read fresh on every call; throws if missing or ambiguous. click acts through accessibility unless mouse:true; wait also finds plain labels. */\ndeclare function ui(windowTitleOrHwnd:string):{click(name:string,o?:{role?:string;nth?:number;timeout_ms?:number;mouse?:boolean}):Promise<string>;set(name:string,value:string,o?:{role?:string;nth?:number;timeout_ms?:number}):Promise<string>;wait(name:string,o?:{role?:string;nth?:number;timeout_ms?:number}):Promise<El>;find(query?:string):Promise<El[]>}\ntype El={ref:string;role:string;name:string;value?:string;state?:string[]}'
+
 const lit = (v: unknown): string =>
   typeof v === 'string' ? `'${v.replace(/'/g, "\\'")}'` : String(v)
 
@@ -194,5 +197,5 @@ export function buildToolDeclarations(tools: Iterable<DeclTool>, only?: readonly
   for (const alias of CODEMODE_ALIASES) {
     if (names.has(alias.target) && want(alias.name)) lines.push(alias.decl)
   }
-  return `type R=Promise<{ok:boolean;text:string;data:any;error?:{code:string;message:string;hint?:string}}>\ndeclare const tools:{\n${lines.map((l) => `${l};`).join('\n')}\n}\ndeclare function sleep(ms:number):Promise<void>`
+  return `type R=Promise<{ok:boolean;text:string;data:any;error?:{code:string;message:string;hint?:string}}>\ndeclare const tools:{\n${lines.map((l) => `${l};`).join('\n')}\n}\ndeclare function sleep(ms:number):Promise<void>${names.has('desktop') && want('desktop') ? `\n${UI_DECL}` : ''}`
 }

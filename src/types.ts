@@ -54,6 +54,8 @@ export interface McphConfig {
   readonly holdMs: number
   readonly approvalTimeoutMs?: number
   readonly enableCodeMode: boolean
+  /** Keep the PC from sleeping while a model is working (released after 10 idle minutes). */
+  readonly keepAwake?: boolean
   readonly policyBypass?: readonly PolicyBypassFeature[]
 }
 
@@ -194,6 +196,10 @@ export interface DesktopElementMark {
   readonly width: number
   readonly height: number
   readonly patterns: readonly string[]
+  /** Current text of the control, when it exposes one (password fields are hidden). */
+  readonly value?: string
+  /** checked/unchecked, selected, expanded/collapsed, disabled. */
+  readonly state?: readonly string[]
 }
 
 export interface DesktopFrame {

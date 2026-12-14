@@ -18,7 +18,7 @@ import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
-import { gitStatus, gitTopLevel } from '../fs/git.ts'
+import { enclosingRepoRoot, gitStatus } from '../fs/git.ts'
 import { resolveInRoots } from '../fs/paths.ts'
 import { foldPath, IS_WIN } from '../platform.ts'
 import { fitToBudget, TOOL_RESULT_BUDGET_BYTES } from '../retention/budget.ts'
@@ -131,14 +131,9 @@ export async function workspaceGitSummary(cwd: string, signal?: AbortSignal): Pr
   }
   if (untrackedDropped > 0) keptLines.push(`(+${untrackedDropped} more)`)
   const status = keptLines.join('\n')
-  let top = ''
-  try {
-    top = await gitTopLevel(cwd, signal)
-  } catch {
-    top = ''
-  }
-  if (!top || foldPath(resolve(top)) === foldPath(resolve(cwd))) return status
-  const header = `repo root: ${resolve(top)} (workspace is a subfolder)`
+  const top = await enclosingRepoRoot(cwd, signal)
+  if (!top) return status
+  const header = `repo root: ${top} (workspace is a subfolder)`
   return status ? `${header}\n${status}` : header
 }
 

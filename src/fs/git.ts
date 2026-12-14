@@ -3,9 +3,10 @@
  */
 
 import { type ChildProcess, spawn } from 'node:child_process'
+import { resolve } from 'node:path'
 import { TextDecoder } from 'node:util'
 import { HarnessError } from '../errors.ts'
-import { cleanToolEnv, NULL_DEVICE, trustedGitPath } from '../platform.ts'
+import { cleanToolEnv, foldPath, NULL_DEVICE, trustedGitPath } from '../platform.ts'
 
 export function validateGitRev(rev: string): string {
   if (!/^[A-Za-z0-9_./~^@{}:-]+$/.test(rev) || rev.startsWith('-')) {
@@ -204,6 +205,19 @@ export async function gitShow(
     args.push('--', ...pathspecs)
   }
   return runGit(cwd, 'show', args, signal)
+}
+
+/**
+ * The repo root when cwd is only a subfolder of it, else undefined. A plain folder inside an unrelated
+ * repo (say, a project in a Downloads folder that has a stray .git) would otherwise show that repo's
+ * files and history as its own. Throws outside a repo.
+ */
+export async function enclosingRepoRoot(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const top = resolve(await gitTopLevel(cwd, signal))
+  return foldPath(top) === foldPath(resolve(cwd)) ? undefined : top
 }
 
 /** Repository root for cwd, routed through the hardened runGit path. Throws outside a repo. */

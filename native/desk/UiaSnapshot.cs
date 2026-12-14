@@ -9,7 +9,8 @@ namespace McpDesk
     public class ShotCacheEntry
     {
         public string ShotId { get; set; }
-        public IntPtr Hwnd { get; set; }
+        /// <summary>Window the shot was aimed at; zero for a full-screen shot.</summary>
+        public IntPtr WindowHwnd { get; set; }
         public int OriginX { get; set; }
         public int OriginY { get; set; }
         public int RawWidth { get; set; }
@@ -27,524 +28,432 @@ namespace McpDesk
     public class DesktopElementMark
     {
         public string Ref { get; set; }
-        public string Role { get; set; }
-        public string Name { get; set; }
         public int X { get; set; }
         public int Y { get; set; }
         public int Width { get; set; }
         public int Height { get; set; }
-        public List<string> Patterns { get; set; }
     }
 
     public class UiaSnapshotResult
     {
-        public List<object> Elements { get; set; }
-        public bool TimedOut { get; set; }
+        public List<object> Elements = new List<object>();
+        /// <summary>Controls that matched, including those past the returned cap.</summary>
+        public int Total;
+        /// <summary>The walk ran out of time or nodes, so controls may be missing.</summary>
+        public bool TimedOut;
     }
 
     public static class UiaSnapshot
     {
-        private static LinkedList<ShotCacheEntry> shotCache = new LinkedList<ShotCacheEntry>();
-        private static object cacheLock = new object();
         private const int MaxCacheSize = 16;
+        private const int MaxElements = 150;
+        private const int MaxNodes = 5000;
+        private const int WalkBudgetMs = 2500;
+        private const int CallTimeoutMs = 3000;
+        private const int MaxTextLength = 100;
 
-        private static BlockingQueue<UiaTask> taskQueue = new BlockingQueue<UiaTask>();
-        private static Thread staThread;
+        private static readonly LinkedList<ShotCacheEntry> shotCache = new LinkedList<ShotCacheEntry>();
+        private static readonly object cacheLock = new object();
 
-        static UiaSnapshot()
+        private static readonly HashSet<string> InteractiveRoles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            staThread = new Thread(StaWorkerLoop);
-            staThread.SetApartmentState(ApartmentState.STA);
-            staThread.IsBackground = true;
-            staThread.Start();
+            "button", "edit", "checkbox", "radiobutton", "combobox", "menuitem",
+            "tabitem", "hyperlink", "listitem", "treeitem", "slider"
+        };
+
+        /// <summary>
+        /// Runs a UI Automation call on its own thread. An app can block a call for as long as it likes
+        /// (Invoke returns only after the click handler does, so a button that opens a modal dialog holds it
+        /// until the dialog closes); a shared worker would leave every later call stuck behind it.
+        /// Returns false when the call is still running at the deadline.
+        /// </summary>
+        private static bool RunWithDeadline(Action work)
+        {
+            Exception failure = null;
+            Thread t = new Thread(delegate()
+            {
+                try { work(); }
+                catch (Exception ex) { failure = ex; }
+            });
+            t.SetApartmentState(ApartmentState.MTA);
+            t.IsBackground = true;
+            t.Start();
+            if (!t.Join(CallTimeoutMs)) return false;
+            if (failure is DeskException) throw new DeskException(((DeskException)failure).Code, failure.Message);
+            if (failure is ElementNotAvailableException) throw new DeskException("REF_STALE", "Element is no longer available.");
+            if (failure is ElementNotEnabledException) throw new DeskException("INVALID_ARGS", "That control is disabled; nothing was done.");
+            if (failure is InvalidOperationException) throw new DeskException("INVALID_ARGS", "The control refused the action: " + failure.Message);
+            if (failure != null) throw new Exception(failure.Message, failure);
+            return true;
         }
 
-        private class UiaTask
+        /// <summary>Remembers where a shot was taken, so its coordinates map back to the screen.</summary>
+        public static void RegisterShot(string shotId, IntPtr windowHwnd, int originX, int originY, int rawWidth, int rawHeight)
         {
-            public string OpType;
-            public string ShotId;
-            public IntPtr TargetHwnd;
-            public int OriginX;
-            public int OriginY;
-            public int RawWidth;
-            public int RawHeight;
-
-            public string Action;
-            public string RefId;
-            public string Value;
-            public string ExpectedHwnd;
-
-            public ManualResetEventSlim Event = new ManualResetEventSlim(false);
-            public UiaSnapshotResult CaptureResult;
-            public string ActionResult;
-            public Exception Exception;
-        }
-
-        private class BlockingQueue<T>
-        {
-            private Queue<T> q = new Queue<T>();
-            private AutoResetEvent signal = new AutoResetEvent(false);
-
-            public void Enqueue(T item)
-            {
-                lock (q)
-                {
-                    q.Enqueue(item);
-                }
-                signal.Set();
-            }
-
-            public T Dequeue()
-            {
-                while (true)
-                {
-                    lock (q)
-                    {
-                        if (q.Count > 0) return q.Dequeue();
-                    }
-                    signal.WaitOne();
-                }
-            }
-        }
-
-        private static void StaWorkerLoop()
-        {
-            while (true)
-            {
-                UiaTask task = taskQueue.Dequeue();
-                try
-                {
-                    if (task.OpType == "capture")
-                    {
-                        task.CaptureResult = DoCaptureSnapshotOnSta(task.ShotId, task.TargetHwnd, task.OriginX, task.OriginY, task.RawWidth, task.RawHeight);
-                    }
-                    else if (task.OpType == "action")
-                    {
-                        task.ActionResult = DoExecuteUiaActionOnSta(task.Action, task.ShotId, task.RefId, task.Value, task.ExpectedHwnd);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    task.Exception = ex;
-                }
-                finally
-                {
-                    task.Event.Set();
-                }
-            }
-        }
-
-        public static UiaSnapshotResult CaptureSnapshot(string shotId, IntPtr targetHwnd, int originX, int originY, int rawWidth, int rawHeight)
-        {
-            UiaTask task = new UiaTask();
-            task.OpType = "capture";
-            task.ShotId = shotId;
-            task.TargetHwnd = targetHwnd;
-            task.OriginX = originX;
-            task.OriginY = originY;
-            task.RawWidth = rawWidth;
-            task.RawHeight = rawHeight;
-
-            taskQueue.Enqueue(task);
-            if (!task.Event.Wait(3000))
-            {
-                Console.Error.WriteLine("UIA capture timed out after 3000ms for shot " + shotId);
-                UiaSnapshotResult timeoutRes = new UiaSnapshotResult();
-                timeoutRes.Elements = new List<object>();
-                timeoutRes.TimedOut = true;
-                return timeoutRes;
-            }
-
-            if (task.Exception != null)
-            {
-                throw task.Exception;
-            }
-
-            return task.CaptureResult;
-        }
-
-        public static string ExecuteUiaAction(string action, string shotId, string refId, string value, string expectedHwnd)
-        {
-            UiaTask task = new UiaTask();
-            task.OpType = "action";
-            task.Action = action;
-            task.ShotId = shotId;
-            task.RefId = refId;
-            task.Value = value;
-            task.ExpectedHwnd = expectedHwnd;
-
-            taskQueue.Enqueue(task);
-            if (!task.Event.Wait(3000))
-            {
-                throw new DeskException("DESK_TIMEOUT", "UIA action timed out after 3000ms.");
-            }
-
-            if (task.Exception != null)
-            {
-                throw task.Exception;
-            }
-
-            return task.ActionResult;
-        }
-
-        private static UiaSnapshotResult DoCaptureSnapshotOnSta(string shotId, IntPtr targetHwnd, int originX, int originY, int rawWidth, int rawHeight)
-        {
-            List<object> list = new List<object>();
-            Dictionary<string, CachedElement> elementsByRef = new Dictionary<string, CachedElement>();
-
-            if (targetHwnd == IntPtr.Zero)
-            {
-                targetHwnd = GetForegroundWindow();
-            }
-
-            AutomationElement root = null;
-            try
-            {
-                root = AutomationElement.FromHandle(targetHwnd);
-            }
-            catch (Exception)
-            {
-                UiaSnapshotResult emptyRes = new UiaSnapshotResult();
-                emptyRes.Elements = list;
-                emptyRes.TimedOut = false;
-                return emptyRes;
-            }
-
-            if (root == null)
-            {
-                UiaSnapshotResult emptyRes = new UiaSnapshotResult();
-                emptyRes.Elements = list;
-                emptyRes.TimedOut = false;
-                return emptyRes;
-            }
-
-            int refCounter = 1;
-            int visitedCount = 0;
-            int interactiveCount = 0;
-            long startTime = Environment.TickCount;
-
-            Queue<QueueNode> q = new Queue<QueueNode>();
-            q.Enqueue(new QueueNode(root, 0));
-
-            TreeWalker walker = TreeWalker.ControlViewWalker;
-
-            while (q.Count > 0 && visitedCount < 800 && interactiveCount < 150)
-            {
-                if (Environment.TickCount - startTime > 2500)
-                {
-                    break;
-                }
-
-                QueueNode qn = q.Dequeue();
-                AutomationElement el = qn.Element;
-                int depth = qn.Depth;
-                visitedCount++;
-
-                if (depth > 12) continue;
-
-                try
-                {
-                    bool isOffscreen = (bool.Parse(el.GetCurrentPropertyValue(AutomationElement.IsOffscreenProperty).ToString()));
-                    if (!isOffscreen)
-                    {
-                        System.Windows.Rect rect = (System.Windows.Rect)el.GetCurrentPropertyValue(AutomationElement.BoundingRectangleProperty);
-                        if (!rect.IsEmpty && rect.Width >= 2 && rect.Height >= 2)
-                        {
-                            string role = "";
-                            try
-                            {
-                                ControlType ct = el.GetCurrentPropertyValue(AutomationElement.ControlTypeProperty) as ControlType;
-                                if (ct != null) role = ct.ProgrammaticName;
-                                if (role.StartsWith("ControlType.")) role = role.Substring(12);
-                            }
-                            catch (Exception) { }
-
-                            string name = "";
-                            try
-                            {
-                                name = el.GetCurrentPropertyValue(AutomationElement.NameProperty) as string;
-                                if (name == null) name = "";
-                                if (name.Length > 100) name = name.Substring(0, 100);
-                            }
-                            catch (Exception) { }
-
-                            List<string> patterns = new List<string>();
-                            bool isInteractive = false;
-
-                            object pObj;
-                            if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pObj)) { patterns.Add("invoke"); isInteractive = true; }
-                            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pObj)) { patterns.Add("value"); isInteractive = true; }
-                            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pObj)) { patterns.Add("toggle"); isInteractive = true; }
-                            if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pObj)) { patterns.Add("selectionItem"); isInteractive = true; }
-                            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pObj)) { patterns.Add("expandCollapse"); isInteractive = true; }
-
-                            string lowerRole = role.ToLowerInvariant();
-                            if (lowerRole == "button" || lowerRole == "edit" || lowerRole == "checkbox" ||
-                                lowerRole == "radiobutton" || lowerRole == "combobox" || lowerRole == "menuitem" ||
-                                lowerRole == "tabitem" || lowerRole == "hyperlink" || lowerRole == "listitem" ||
-                                lowerRole == "treeitem" || lowerRole == "slider")
-                            {
-                                isInteractive = true;
-                            }
-
-                            if (isInteractive)
-                            {
-                                int rx = (int)rect.X;
-                                int ry = (int)rect.Y;
-                                int rw = (int)rect.Width;
-                                int rh = (int)rect.Height;
-
-                                int normX = 0;
-                                int normY = 0;
-                                int normW = 0;
-                                int normH = 0;
-
-                                if (rawWidth > 0 && rawHeight > 0)
-                                {
-                                    normX = (int)Math.Round(((rx - originX) * 1000.0) / rawWidth);
-                                    normY = (int)Math.Round(((ry - originY) * 1000.0) / rawHeight);
-                                    normW = (int)Math.Round((rw * 1000.0) / rawWidth);
-                                    normH = (int)Math.Round((rh * 1000.0) / rawHeight);
-                                }
-
-                                if (normX < 0) normX = 0; if (normX > 1000) normX = 1000;
-                                if (normY < 0) normY = 0; if (normY > 1000) normY = 1000;
-                                if (normW < 0) normW = 0; if (normW > 1000) normW = 1000;
-                                if (normH < 0) normH = 0; if (normH > 1000) normH = 1000;
-
-                                string refKey = "d" + (refCounter++);
-
-                                DesktopElementMark mark = new DesktopElementMark();
-                                mark.Ref = refKey;
-                                mark.Role = role;
-                                mark.Name = name;
-                                mark.X = normX;
-                                mark.Y = normY;
-                                mark.Width = normW;
-                                mark.Height = normH;
-                                mark.Patterns = patterns;
-
-                                CachedElement ce = new CachedElement();
-                                ce.Element = el;
-                                ce.Mark = mark;
-                                ce.Hwnd = targetHwnd;
-
-                                elementsByRef[refKey] = ce;
-
-                                Dictionary<string, object> dict = new Dictionary<string, object>();
-                                dict["ref"] = refKey;
-                                dict["role"] = role;
-                                dict["name"] = name;
-                                dict["x"] = normX;
-                                dict["y"] = normY;
-                                dict["width"] = normW;
-                                dict["height"] = normH;
-                                dict["patterns"] = patterns;
-
-                                list.Add(dict);
-                                interactiveCount++;
-
-                                if (interactiveCount >= 150) break;
-                            }
-                        }
-                    }
-
-                    AutomationElement child = walker.GetFirstChild(el);
-                    while (child != null)
-                    {
-                        q.Enqueue(new QueueNode(child, depth + 1));
-                        child = walker.GetNextSibling(child);
-                    }
-                }
-                catch (Exception) { }
-            }
-
             ShotCacheEntry entry = new ShotCacheEntry();
             entry.ShotId = shotId;
-            entry.Hwnd = targetHwnd;
+            entry.WindowHwnd = windowHwnd;
             entry.OriginX = originX;
             entry.OriginY = originY;
             entry.RawWidth = rawWidth;
             entry.RawHeight = rawHeight;
-            entry.ElementsByRef = elementsByRef;
-
+            entry.ElementsByRef = new Dictionary<string, CachedElement>();
             lock (cacheLock)
             {
                 shotCache.AddLast(entry);
-                if (shotCache.Count > MaxCacheSize)
-                {
-                    shotCache.RemoveFirst();
-                }
-            }
-
-            UiaSnapshotResult res = new UiaSnapshotResult();
-            res.Elements = list;
-            res.TimedOut = false;
-            return res;
-        }
-
-        private class QueueNode
-        {
-            public AutomationElement Element;
-            public int Depth;
-            public QueueNode(AutomationElement e, int d)
-            {
-                Element = e;
-                Depth = d;
+                if (shotCache.Count > MaxCacheSize) shotCache.RemoveFirst();
             }
         }
 
-        private static string DoExecuteUiaActionOnSta(string action, string shotId, string refId, string value, string expectedHwnd)
+        public static ShotCacheEntry GetShot(string shotId)
         {
-            ShotCacheEntry shot = null;
             lock (cacheLock)
             {
                 foreach (ShotCacheEntry sce in shotCache)
                 {
-                    if (sce.ShotId == shotId)
-                    {
-                        shot = sce;
-                        break;
-                    }
+                    if (sce.ShotId == shotId) return sce;
                 }
             }
+            throw new DeskException("REF_STALE", "Unknown or expired shot_id: " + shotId);
+        }
 
-            if (shot == null)
-            {
-                throw new DeskException("REF_STALE", "Unknown or expired shot_id: " + shotId);
-            }
-
+        public static CachedElement GetElement(string shotId, string refId)
+        {
+            ShotCacheEntry shot = GetShot(shotId);
             CachedElement ce;
-            if (shot.ElementsByRef == null || !shot.ElementsByRef.TryGetValue(refId, out ce))
+            if (refId == null || !shot.ElementsByRef.TryGetValue(refId, out ce))
             {
                 throw new DeskException("REF_STALE", "Unknown ref '" + refId + "' in shot " + shotId);
             }
+            return ce;
+        }
 
-            if (!string.IsNullOrEmpty(expectedHwnd))
+        public static UiaSnapshotResult CaptureSnapshot(string shotId, IntPtr targetHwnd, string query)
+        {
+            ShotCacheEntry shot = GetShot(shotId);
+            UiaSnapshotResult result = null;
+            Dictionary<string, CachedElement> refs = null;
+            bool finished = RunWithDeadline(delegate()
             {
-                IntPtr exp = IntPtr.Zero;
-                try
-                {
-                    if (expectedHwnd.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                    {
-                        exp = new IntPtr(Convert.ToInt64(expectedHwnd.Substring(2), 16));
-                    }
-                    else
-                    {
-                        exp = new IntPtr(Convert.ToInt64(expectedHwnd));
-                    }
-                }
-                catch (Exception) { }
-
-                if (exp != IntPtr.Zero && GetForegroundWindow() != exp)
-                {
-                    throw new DeskException("FOCUS_STOLEN", "Foreground window changed during UIA action.");
-                }
+                Dictionary<string, CachedElement> found = new Dictionary<string, CachedElement>();
+                UiaSnapshotResult res = Walk(shot, targetHwnd, query, found);
+                refs = found;
+                result = res;
+            });
+            if (!finished)
+            {
+                UiaSnapshotResult timedOut = new UiaSnapshotResult();
+                timedOut.TimedOut = true;
+                return timedOut;
             }
+            shot.ElementsByRef = refs;
+            return result;
+        }
 
+        /// <summary>
+        /// Acts on an element through the accessibility channel, so it works while the window is covered.
+        /// Returns what was done. An app still inside its handler at the deadline is reported as running:
+        /// the click landed, and the usual cause is a modal dialog it opened.
+        /// </summary>
+        public static string ExecuteUiaAction(string action, string shotId, string refId, string value, string expectedHwnd, out bool stillRunning)
+        {
+            CachedElement ce = GetElement(shotId, refId);
             if (Input.IsSecureDesktop())
             {
                 throw new DeskException("E_SECURE_DESKTOP", "Cannot execute UIA action on secure desktop.");
             }
+            if (Capture.IsProtectedHwnd(ce.Hwnd))
+            {
+                throw new DeskException("APPROVAL_DENIED", "Input refused: the element belongs to a protected window.");
+            }
+            IntPtr expected = Input.ParseHwnd(expectedHwnd);
+            if (expected != IntPtr.Zero && expected != ce.Hwnd)
+            {
+                throw new DeskException("INVALID_ARGS", "Ref '" + refId + "' belongs to window 0x" + ce.Hwnd.ToInt64().ToString("X") + ", not " + expectedHwnd + ".");
+            }
 
-            try
+            string started = null;
+            string done = null;
+            bool finished = RunWithDeadline(delegate()
             {
-                object patObj;
-                if (action == "invoke")
-                {
-                    if (ce.Element.TryGetCurrentPattern(InvokePattern.Pattern, out patObj))
-                    {
-                        ((InvokePattern)patObj).Invoke();
-                        return "ok";
-                    }
-                    throw new DeskException("INVALID_ARGS", "Element does not support InvokePattern.");
-                }
-                else if (action == "set_value")
-                {
-                    if (ce.Element.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
-                    {
-                        ((ValuePattern)patObj).SetValue(value != null ? value : "");
-                        return "ok";
-                    }
-                    throw new DeskException("INVALID_ARGS", "Element does not support ValuePattern.");
-                }
-                else if (action == "toggle")
-                {
-                    if (ce.Element.TryGetCurrentPattern(TogglePattern.Pattern, out patObj))
-                    {
-                        TogglePattern tp = (TogglePattern)patObj;
-                        tp.Toggle();
-                        ToggleState state = tp.Current.ToggleState;
-                        return state.ToString().ToLowerInvariant();
-                    }
-                    throw new DeskException("INVALID_ARGS", "Element does not support TogglePattern.");
-                }
-                else
-                {
-                    throw new DeskException("INVALID_ARGS", "Unknown UIA action: " + action);
-                }
-            }
-            catch (ElementNotAvailableException)
+                done = RunPattern(ce.Element, action, value, delegate(string name) { started = name; });
+            });
+            stillRunning = !finished;
+            if (finished) return done;
+            if (started == null || action == "set_value")
             {
-                throw new DeskException("REF_STALE", "Element is no longer available.");
+                throw new DeskException("DESK_TIMEOUT", "The app did not answer the UIA request within " + CallTimeoutMs + "ms.");
             }
+            return started;
         }
 
-        public static bool TryGetMark(string shotId, string refId, out DesktopElementMark mark)
+        /// <summary>
+        /// Selecting through UIA moves a classic list box's highlight but skips the notification a click
+        /// sends, so the app never learns that the selection changed. Send it the way the control does.
+        /// </summary>
+        private static void NotifyListBox(AutomationElement item)
         {
-            mark = null;
-            ShotCacheEntry shot = null;
-            lock (cacheLock)
-            {
-                foreach (ShotCacheEntry sce in shotCache)
-                {
-                    if (sce.ShotId == shotId)
-                    {
-                        shot = sce;
-                        break;
-                    }
-                }
-            }
-
-            if (shot == null || shot.ElementsByRef == null) return false;
-            CachedElement ce;
-            if (shot.ElementsByRef.TryGetValue(refId, out ce))
-            {
-                mark = ce.Mark;
-                return true;
-            }
-            return false;
+            // Not SelectionItemPattern.SelectionContainer: for WinForms it carries no class or handle.
+            AutomationElement list = TreeWalker.ControlViewWalker.GetParent(item);
+            if (list == null || list.Current.ClassName.IndexOf("LISTBOX", StringComparison.OrdinalIgnoreCase) < 0) return;
+            IntPtr hwnd = new IntPtr(list.Current.NativeWindowHandle);
+            if (hwnd == IntPtr.Zero) return;
+            SendMessageW(GetParent(hwnd), WM_COMMAND, new IntPtr((LBN_SELCHANGE << 16) | (GetDlgCtrlID(hwnd) & 0xFFFF)), hwnd);
         }
 
-        public static bool TryGetShotBounds(string shotId, out int originX, out int originY, out int rawWidth, out int rawHeight)
-        {
-            originX = 0;
-            originY = 0;
-            rawWidth = 0;
-            rawHeight = 0;
-
-            ShotCacheEntry shot = null;
-            lock (cacheLock)
-            {
-                foreach (ShotCacheEntry sce in shotCache)
-                {
-                    if (sce.ShotId == shotId)
-                    {
-                        shot = sce;
-                        break;
-                    }
-                }
-            }
-
-            if (shot == null) return false;
-            originX = shot.OriginX;
-            originY = shot.OriginY;
-            rawWidth = shot.RawWidth;
-            rawHeight = shot.RawHeight;
-            return true;
-        }
+        private const uint WM_COMMAND = 0x0111;
+        private const int LBN_SELCHANGE = 1;
 
         [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
+        private static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int GetDlgCtrlID(IntPtr hWnd);
+
+        private static string RunPattern(AutomationElement el, string action, string value, Action<string> starting)
+        {
+            object p;
+            if (action == "set_value")
+            {
+                if (!el.TryGetCurrentPattern(ValuePattern.Pattern, out p))
+                {
+                    throw new DeskException("INVALID_ARGS", "Element does not support ValuePattern.");
+                }
+                ((ValuePattern)p).SetValue(value ?? "");
+                return "set_value";
+            }
+            if (action == "toggle")
+            {
+                if (!el.TryGetCurrentPattern(TogglePattern.Pattern, out p))
+                {
+                    throw new DeskException("INVALID_ARGS", "Element does not support TogglePattern.");
+                }
+                starting("toggle");
+                ((TogglePattern)p).Toggle();
+                return ((TogglePattern)p).Current.ToggleState.ToString().ToLowerInvariant();
+            }
+            if (action != "invoke")
+            {
+                throw new DeskException("INVALID_ARGS", "Unknown UIA action: " + action);
+            }
+
+            // A click on a list, tree or tab item selects it. Those also expose Invoke, but there it runs the
+            // item's default action and can report success with nothing selected, so selection goes first.
+            ControlType type = el.Current.ControlType;
+            bool selectsOnClick = type == ControlType.ListItem || type == ControlType.TreeItem || type == ControlType.TabItem;
+            bool selectable = el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p);
+            if (selectsOnClick && selectable)
+            {
+                starting("select");
+                ((SelectionItemPattern)p).Select();
+                NotifyListBox(el);
+                return "select";
+            }
+            if (el.TryGetCurrentPattern(InvokePattern.Pattern, out p))
+            {
+                starting("invoke");
+                ((InvokePattern)p).Invoke();
+                return "invoke";
+            }
+            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out p))
+            {
+                starting("toggle");
+                ((TogglePattern)p).Toggle();
+                return "toggle";
+            }
+            if (selectable && el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p))
+            {
+                starting("select");
+                ((SelectionItemPattern)p).Select();
+                return "select";
+            }
+            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out p))
+            {
+                ExpandCollapsePattern ec = (ExpandCollapsePattern)p;
+                if (ec.Current.ExpandCollapseState == ExpandCollapseState.Expanded)
+                {
+                    starting("collapse");
+                    ec.Collapse();
+                    return "collapse";
+                }
+                starting("expand");
+                ec.Expand();
+                return "expand";
+            }
+            throw new DeskException("INVALID_ARGS", "Element has no invoke, toggle, select or expand action; use click with its ref.");
+        }
+
+        private static CacheRequest BuildCacheRequest()
+        {
+            CacheRequest req = new CacheRequest();
+            req.TreeScope = TreeScope.Element;
+            req.TreeFilter = Automation.ControlViewCondition;
+            req.Add(AutomationElement.NameProperty);
+            req.Add(AutomationElement.ControlTypeProperty);
+            req.Add(AutomationElement.BoundingRectangleProperty);
+            req.Add(AutomationElement.IsOffscreenProperty);
+            req.Add(AutomationElement.IsEnabledProperty);
+            req.Add(AutomationElement.IsPasswordProperty);
+            req.Add(InvokePattern.Pattern);
+            req.Add(ValuePattern.Pattern);
+            req.Add(ValuePattern.ValueProperty);
+            req.Add(TogglePattern.Pattern);
+            req.Add(TogglePattern.ToggleStateProperty);
+            req.Add(SelectionItemPattern.Pattern);
+            req.Add(SelectionItemPattern.IsSelectedProperty);
+            req.Add(ExpandCollapsePattern.Pattern);
+            req.Add(ExpandCollapsePattern.ExpandCollapseStateProperty);
+            return req;
+        }
+
+        /// <summary>
+        /// Breadth-first walk that fetches each parent's children, with every property, in one call.
+        /// Reading properties one at a time costs a cross-process round trip each, which is why a
+        /// depth cap used to be needed; Electron and browser content sits 15-30 levels down.
+        /// </summary>
+        private static UiaSnapshotResult Walk(ShotCacheEntry shot, IntPtr targetHwnd, string query, Dictionary<string, CachedElement> refs)
+        {
+            UiaSnapshotResult res = new UiaSnapshotResult();
+            CacheRequest req = BuildCacheRequest();
+            AutomationElement root;
+            using (req.Activate())
+            {
+                root = AutomationElement.FromHandle(targetHwnd);
+            }
+
+            int started = Environment.TickCount;
+            int visited = 0;
+            Queue<AutomationElement> pending = new Queue<AutomationElement>();
+            AddIfInteractive(root, shot, targetHwnd, query, refs, res);
+            pending.Enqueue(root);
+
+            while (pending.Count > 0)
+            {
+                if (visited >= MaxNodes || Environment.TickCount - started > WalkBudgetMs)
+                {
+                    res.TimedOut = true;
+                    break;
+                }
+                AutomationElementCollection children;
+                try
+                {
+                    using (req.Activate())
+                    {
+                        children = pending.Dequeue().FindAll(TreeScope.Children, Automation.ControlViewCondition);
+                    }
+                }
+                catch (ElementNotAvailableException)
+                {
+                    continue; // closed while walking
+                }
+                foreach (AutomationElement child in children)
+                {
+                    visited++;
+                    AddIfInteractive(child, shot, targetHwnd, query, refs, res);
+                    pending.Enqueue(child);
+                }
+            }
+            return res;
+        }
+
+        private static string Clip(string s)
+        {
+            if (s == null) return "";
+            return s.Length > MaxTextLength ? s.Substring(0, MaxTextLength) : s;
+        }
+
+        private static int Norm(double offset, int size)
+        {
+            if (size <= 0) return 0;
+            return Math.Max(0, Math.Min(1000, (int)Math.Round(offset * 1000.0 / size)));
+        }
+
+        private static void AddIfInteractive(AutomationElement el, ShotCacheEntry shot, IntPtr hwnd, string query, Dictionary<string, CachedElement> refs, UiaSnapshotResult res)
+        {
+            AutomationElement.AutomationElementInformation info = el.Cached;
+            if (info.IsOffscreen) return;
+            System.Windows.Rect rect = info.BoundingRectangle;
+            if (rect.IsEmpty || rect.Width < 2 || rect.Height < 2) return;
+
+            string role = info.ControlType == null ? "" : info.ControlType.ProgrammaticName.Replace("ControlType.", "");
+            List<string> patterns = new List<string>();
+            List<string> state = new List<string>();
+            string value = null;
+            object p;
+            if (el.TryGetCachedPattern(InvokePattern.Pattern, out p)) patterns.Add("invoke");
+            if (el.TryGetCachedPattern(ValuePattern.Pattern, out p))
+            {
+                patterns.Add("value");
+                value = info.IsPassword ? "(hidden password)" : Clip(((ValuePattern)p).Cached.Value);
+            }
+            if (el.TryGetCachedPattern(TogglePattern.Pattern, out p))
+            {
+                patterns.Add("toggle");
+                ToggleState ts = ((TogglePattern)p).Cached.ToggleState;
+                state.Add(ts == ToggleState.On ? "checked" : ts == ToggleState.Off ? "unchecked" : "mixed");
+            }
+            if (el.TryGetCachedPattern(SelectionItemPattern.Pattern, out p))
+            {
+                patterns.Add("selectionItem");
+                if (((SelectionItemPattern)p).Cached.IsSelected) state.Add("selected");
+            }
+            if (el.TryGetCachedPattern(ExpandCollapsePattern.Pattern, out p))
+            {
+                ExpandCollapseState es = ((ExpandCollapsePattern)p).Cached.ExpandCollapseState;
+                if (es != ExpandCollapseState.LeafNode)
+                {
+                    patterns.Add("expandCollapse");
+                    state.Add(es == ExpandCollapseState.Collapsed ? "collapsed" : "expanded");
+                }
+            }
+            if (patterns.Count == 0 && !InteractiveRoles.Contains(role))
+            {
+                // Plain text ("Saved", a total, an error) is only listed when asked for by query:
+                // a page can hold hundreds of labels.
+                if (role != "Text" || string.IsNullOrEmpty(query)) return;
+            }
+            if (!info.IsEnabled) state.Add("disabled");
+
+            string name = Clip(info.Name);
+            if (!string.IsNullOrEmpty(query) &&
+                name.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 &&
+                role.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0 &&
+                (value == null || value.IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0))
+            {
+                return;
+            }
+
+            res.Total++;
+            if (res.Elements.Count >= MaxElements) return;
+
+            DesktopElementMark mark = new DesktopElementMark();
+            mark.Ref = "d" + res.Total;
+            mark.X = Norm(rect.X - shot.OriginX, shot.RawWidth);
+            mark.Y = Norm(rect.Y - shot.OriginY, shot.RawHeight);
+            mark.Width = Norm(rect.Width, shot.RawWidth);
+            mark.Height = Norm(rect.Height, shot.RawHeight);
+
+            CachedElement ce = new CachedElement();
+            ce.Element = el;
+            ce.Mark = mark;
+            ce.Hwnd = hwnd;
+            refs[mark.Ref] = ce;
+
+            Dictionary<string, object> dict = new Dictionary<string, object>();
+            dict["ref"] = mark.Ref;
+            dict["role"] = role;
+            dict["name"] = name;
+            dict["x"] = mark.X;
+            dict["y"] = mark.Y;
+            dict["width"] = mark.Width;
+            dict["height"] = mark.Height;
+            dict["patterns"] = patterns;
+            if (!string.IsNullOrEmpty(value)) dict["value"] = value;
+            if (state.Count > 0) dict["state"] = state;
+            res.Elements.Add(dict);
+        }
     }
 }

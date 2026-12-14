@@ -36,6 +36,8 @@ export interface JobMetrics {
   readonly peakJobMemBytes: number
   readonly readBytes: number
   readonly writeBytes: number
+  /** Processes the command left behind, ended with the job (Windows only). */
+  readonly leftRunning?: readonly string[]
 }
 
 export interface JobManagerOptions {
@@ -57,6 +59,8 @@ export interface StartJobOptions {
   readonly keepStdin?: boolean
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly timeoutMs?: number
+  /** A server or app meant to keep running, rather than a command expected to finish. */
+  readonly daemon?: boolean
 }
 
 export interface JobPollResult {
@@ -75,6 +79,7 @@ interface InternalJob {
   readonly shell: ShellKind
   readonly commandPreview: string
   readonly cwd: string
+  readonly daemon: boolean
   status: 'running' | 'exited' | 'killed' | 'timeout' | 'lost'
   stopRequested: 'killed' | 'timeout' | null
   exitCode: number | null
@@ -150,7 +155,13 @@ export class JobManager {
     this.logger = options.logger
   }
 
-  private getJobwrapPath(): string {
+  /** True while a command that is expected to finish is still running. */
+  hasUnfinishedCommand(): boolean {
+    for (const j of this.jobs.values()) if (!j.settled && !j.daemon) return true
+    return false
+  }
+
+  getJobwrapPath(): string {
     if (this.resolvedJobwrapPath) return this.resolvedJobwrapPath
     if (this.jobwrapPath) {
       this.resolvedJobwrapPath = this.jobwrapPath
@@ -288,6 +299,7 @@ export class JobManager {
       shell: opts.shell,
       commandPreview: opts.command.length > 120 ? `${opts.command.slice(0, 117)}...` : opts.command,
       cwd: opts.cwd,
+      daemon: opts.daemon === true,
       status: 'running',
       stopRequested: null,
       exitCode: null,

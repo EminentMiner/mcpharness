@@ -40,6 +40,7 @@ export interface DesktopCaptureParams {
   readonly maxDim?: number
   readonly format?: 'jpeg' | 'png'
   readonly includeUia?: boolean
+  readonly query?: string
 }
 
 export interface DesktopCaptureResult extends DesktopFrame {
@@ -49,6 +50,8 @@ export interface DesktopCaptureResult extends DesktopFrame {
   readonly rawHeight: number
   readonly redactedCount: number
   readonly uiaTimedOut?: boolean
+  /** Controls that matched, including those past the returned cap. */
+  readonly elementsTotal: number
 }
 
 export interface DesktopInputParams {
@@ -121,6 +124,7 @@ const KNOWN_ERROR_CODES: readonly ErrorCode[] = [
   'E_SECURE_DESKTOP',
   'E_UIPI_ELEVATED',
   'FOCUS_STOLEN',
+  'WINDOW_OCCLUDED',
   'E_INPUT_PARTIAL',
   'IMAGE_TOO_LARGE',
   'DESK_DPI_INVALID',
@@ -154,6 +158,8 @@ function hintForDeskError(code: ErrorCode): string | undefined {
       return 'Capture a fresh screenshot via look(action="screen" | "window") to obtain a current shot_id and element refs.'
     case 'FOCUS_STOLEN':
       return 'Foreground window changed before the action ran; refocus the target window or omit expected_hwnd.'
+    case 'WINDOW_OCCLUDED':
+      return 'If that window is a dialog of the same app, handle it first. Otherwise use uia_invoke / uia_set_value with a ref, which work on covered windows.'
     case 'DESK_UNAVAILABLE':
       return 'Ensure an interactive desktop session is active, permissions are granted, and the target window is not protected.'
     case 'DESK_TIMEOUT':
@@ -443,10 +449,12 @@ export class DesktopSidecar {
       maxDim: params.maxDim,
       format: params.format ?? 'jpeg',
       includeUia: params.includeUia ?? true,
+      query: params.query,
     })
 
     const imageBase64 = typeof res.imageBase64 === 'string' ? res.imageBase64 : ''
     const jpegBytes = Buffer.from(imageBase64, 'base64')
+    const elements = (Array.isArray(res.elements) ? res.elements : []) as DesktopElementMark[]
 
     return {
       shotId: typeof res.shotId === 'string' ? res.shotId : '',
@@ -458,7 +466,8 @@ export class DesktopSidecar {
       monitor: typeof res.monitor === 'number' ? res.monitor : 0,
       windowTitle: typeof res.windowTitle === 'string' ? res.windowTitle : '',
       hwnd: typeof res.hwnd === 'string' ? res.hwnd : '',
-      elements: (Array.isArray(res.elements) ? res.elements : []) as DesktopElementMark[],
+      elements,
+      elementsTotal: typeof res.elementsTotal === 'number' ? res.elementsTotal : elements.length,
       mimeType: res.mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
       imageBase64,
       jpegBytes,
@@ -474,6 +483,7 @@ export class DesktopSidecar {
     action: string
     screenX?: number
     screenY?: number
+    activated?: boolean
     dryRun?: boolean
     vks?: number[]
   }> {
@@ -497,6 +507,7 @@ export class DesktopSidecar {
       action: typeof res.action === 'string' ? res.action : params.action,
       screenX: typeof res.screenX === 'number' ? res.screenX : undefined,
       screenY: typeof res.screenY === 'number' ? res.screenY : undefined,
+      activated: res.activated === true ? true : undefined,
       dryRun: res.dryRun === true ? true : undefined,
       vks: Array.isArray(res.vks)
         ? res.vks.filter((v): v is number => typeof v === 'number')
@@ -504,9 +515,14 @@ export class DesktopSidecar {
     }
   }
 
-  async uiaAction(
-    params: DesktopUiaActionParams,
-  ): Promise<{ ok: boolean; action: string; ref: string; state?: string }> {
+  async uiaAction(params: DesktopUiaActionParams): Promise<{
+    ok: boolean
+    action: string
+    ref: string
+    state?: string
+    performed?: string
+    stillRunning?: boolean
+  }> {
     const res = await this.request('uia_action', {
       action: params.action,
       shotId: params.shotId,
@@ -519,6 +535,8 @@ export class DesktopSidecar {
       action: typeof res.action === 'string' ? res.action : params.action,
       ref: typeof res.ref === 'string' ? res.ref : params.ref,
       state: typeof res.state === 'string' ? res.state : undefined,
+      performed: typeof res.actionResult === 'string' ? res.actionResult : undefined,
+      stillRunning: res.stillRunning === true ? true : undefined,
     }
   }
 

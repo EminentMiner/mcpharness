@@ -131,7 +131,11 @@ export function shapeOf(tool: string, args: Record<string, unknown>): Shape {
   }
   if (tool === 'code_query') {
     let setsCwd = false
-    for (const op of Array.isArray(args.ops) ? args.ops : []) {
+    const ops = Array.isArray(args.ops) ? args.ops : []
+    // A job id already says which project it is, as with exec poll.
+    const placed = ops.filter((op) => (op as { op?: unknown } | null)?.op !== 'job')
+    if (ops.length > 0 && placed.length === 0) return { locs, readOnly: true, dependent: false }
+    for (const op of placed) {
       const o = (op ?? {}) as Record<string, unknown>
       if (o.op === 'set_cwd') setsCwd = true
       const before = locs.length

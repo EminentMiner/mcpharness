@@ -310,6 +310,7 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
     holdMs,
     approvalTimeoutMs,
     enableCodeMode,
+    keepAwake: raw.keepAwake === true,
     policyBypass: parsePolicyBypass(raw.policyBypass),
   }
 }

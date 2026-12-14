@@ -35,7 +35,7 @@ import {
   NOTICE_RESERVE_BYTES,
   TOOL_RESULT_BUDGET_BYTES,
 } from '../retention/budget.ts'
-import type { McphConfig, ToolDefinition } from '../types.ts'
+import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -250,8 +250,92 @@ export function failureHint(
     /\\"/.test(command) &&
     /missing the terminator|Unexpected token|missing closing/i.test(output)
   )
-    return 'Hint: PowerShell does not escape quotes with backslash. Use single quotes outside, double "" inside, or write a script file.'
+    return 'Hint: PowerShell does not escape quotes with backslash. Pass the code through stdin instead: command "python -" or "node -" with stdin=<code>.'
   return ''
+}
+
+/** Status and output of one job. Shared by exec action=poll and the read-only code_query op=job. */
+export async function pollJob(
+  jobs: JobManager,
+  dataDir: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+): Promise<ToolResult> {
+  const jobId = args.job_id
+  if (typeof jobId !== 'string' || jobId.trim() === '') {
+    throw new HarnessError(
+      "Missing or invalid 'job_id' parameter for poll action",
+      'INVALID_ARGS',
+      { hint: 'Provide job_id for polling.' },
+    )
+  }
+  const offset = parseOptionalNumber(args.offset, 'offset', 0, Number.MAX_SAFE_INTEGER, true)
+  const maxBytes = clampPageBytes(parseOptionalNumber(args.max_bytes, 'max_bytes', 1, 262144, true))
+  if (args.from_spill === true) {
+    const visible = jobs.list(ctx.sessionId, ctx.familyId).some((j) => j.jobId === jobId)
+    const spillPath = join(dataDir, 'spill', `${jobId}.log`)
+    if (!visible || !existsSync(spillPath)) {
+      throw new HarnessError(`No spill output for job: ${jobId}`, 'JOB_NOT_FOUND')
+    }
+    const page = readSpillPage(spillPath, offset ?? 0, maxBytes)
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Job ${jobId} spill page: raw bytes ${Math.min(offset ?? 0, page.totalBytes)}-${page.nextOffset} of ${page.totalBytes} (next offset: ${page.nextOffset})\n\n${page.text}`,
+        },
+      ],
+      structuredContent: {
+        jobId,
+        text: page.text,
+        nextOffset: page.nextOffset,
+        totalBytes: page.totalBytes,
+        spillPath,
+      },
+    }
+  }
+  const waitArg = parseWaitS(args.wait_s, 0, 45)
+  const waitS = waitArg.seconds
+  if (waitS !== undefined && waitS > 0) {
+    await jobs.wait(jobId, waitS * 1000, ctx.signal, ctx.sessionId, ctx.familyId)
+  }
+  const pollResult = jobs.poll(jobId, offset, maxBytes, ctx.sessionId, ctx.familyId)
+
+  return {
+    content: [
+      {
+        type: 'text',
+        text: `Job ${pollResult.view.jobId} status: ${pollResult.view.status} (cursor: ${pollResult.nextOffset})${waitClampNote(waitArg)}\n\n${pollResult.text}`,
+      },
+    ],
+    structuredContent: {
+      job: pollResult.view,
+      text: pollResult.text,
+      nextOffset: pollResult.nextOffset,
+      lossy: pollResult.lossy,
+      ...(pollResult.spillPath ? { spillPath: pollResult.spillPath } : {}),
+    },
+  }
+}
+
+export function listJobs(jobs: JobManager, ctx: ToolContext): ToolResult {
+  const list = jobs.list(ctx.sessionId, ctx.familyId)
+  const summary = list
+    .map((j) => `- [${j.jobId}] ${j.status} (${j.shell}) cwd=${j.cwd} cmd="${j.commandPreview}"`)
+    .join('\n')
+
+  return {
+    content: [
+      {
+        type: 'text',
+        text:
+          list.length > 0
+            ? `Active/recent jobs in session:\n${summary}`
+            : 'No jobs found in session.',
+      },
+    ],
+    structuredContent: { jobs: list },
+  }
 }
 
 export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefinition {
@@ -259,8 +343,8 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
     name: 'exec',
     title: 'Execute Shell Command',
     description: IS_WIN
-      ? 'Run shell commands (run), concurrent checks (checks), or manage background jobs (poll, stdin, kill, list). Default shell is PowerShell: inline code with nested quotes (python -c "...", node -e "...") gets mangled, so write a script file first (code_patch files) and run that.'
-      : `Run shell commands (run), concurrent checks (checks), or manage background jobs (poll, stdin, kill, list). Default shell is bash (/bin/bash --noprofile --norc${IS_MAC ? '; note macOS ships GNU bash 3.2' : ''}). For complex multiline scripts, write a script file first (code_patch files) and run that.`,
+      ? 'Run shell commands (run), concurrent checks (checks), or manage background jobs (poll, stdin, kill, list). Default shell is PowerShell: inline code with nested quotes (python -c "...", node -e "...") gets mangled, so pass code through stdin instead: command "python -" or "node -" with stdin=<code>. To follow a background job, use code_query op=job (read-only).'
+      : `Run shell commands (run), concurrent checks (checks), or manage background jobs (poll, stdin, kill, list). Default shell is bash (/bin/bash --noprofile --norc${IS_MAC ? '; note macOS ships GNU bash 3.2' : ''}). For multiline Python/Node code, pass it through stdin: command "python3 -" or "node -" with stdin=<code>. To follow a background job, use code_query op=job (read-only).`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -452,10 +536,14 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           }
           return `${passed ? 'PASS' : 'FAIL'} (exit=${r.exitCode}, ${r.durationMs}ms): ${r.command}\n${r.output}`
         })
+        // A failing test is an answer, not a tool error: some clients drop the text of isError results.
+        const failed = results.filter((r) => r.status !== 'exited' || r.exitCode !== 0).length
+        const verdict = allPassed
+          ? `All ${results.length} checks passed.`
+          : `${failed} of ${results.length} checks FAILED.`
         return {
-          content: [{ type: 'text', text: lines.join('\n\n') }],
+          content: [{ type: 'text', text: [verdict, ...lines].join('\n\n') }],
           structuredContent: { allPassed, results },
-          isError: !allPassed,
         }
       }
 
@@ -676,6 +764,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           keepStdin: args.keep_stdin === true || isDaemon,
           env,
           timeoutMs: timeoutS !== undefined ? timeoutS * 1000 : undefined,
+          daemon: isDaemon,
         })
 
         const settledView = await jobs.wait(
@@ -705,19 +794,24 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
 
         const statusHeader =
           settledView.status === 'running'
-            ? `Job ${settledView.jobId} running in background (wait_s=${waitS}${waitClampNote(waitArg)}, cursor: ${pollResult.nextOffset})`
+            ? `Job ${settledView.jobId} running in background (wait_s=${waitS}${waitClampNote(waitArg)}, cursor: ${pollResult.nextOffset}). Follow it with code_query op=job job_id=${settledView.jobId}`
             : `Job ${settledView.jobId} settled with status '${settledView.status}' (exit code ${settledView.exitCode})`
 
         const hint =
           settledView.status === 'running'
             ? ''
             : failureHint(shell, command, pollResult.text, settledView.exitCode)
+        const left = pollResult.metrics?.leftRunning ?? []
+        const reaped =
+          left.length > 0
+            ? `\n\nWarning: ${left.join(', ')} was still running when the command finished, so it was stopped. To keep a server or app running, make it the command itself (not Start-Process or &) and set daemon=true.`
+            : ''
 
         return {
           content: [
             {
               type: 'text',
-              text: `${statusHeader}\n\n${shownText}${hint ? `\n\n${hint}` : ''}${consequencesTrailer}`,
+              text: `${statusHeader}\n\n${shownText}${hint ? `\n\n${hint}` : ''}${reaped}${consequencesTrailer}`,
             },
           ],
           structuredContent: {
@@ -785,65 +879,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         }
       }
 
-      if (action === 'poll') {
-        const jobId = args.job_id
-        if (typeof jobId !== 'string' || jobId.trim() === '') {
-          throw new HarnessError(
-            "Missing or invalid 'job_id' parameter for poll action",
-            'INVALID_ARGS',
-            { hint: 'Provide job_id for polling.' },
-          )
-        }
-        const offset = parseOptionalNumber(args.offset, 'offset', 0, Number.MAX_SAFE_INTEGER, true)
-        const maxBytes = clampPageBytes(
-          parseOptionalNumber(args.max_bytes, 'max_bytes', 1, 262144, true),
-        )
-        if (args.from_spill === true) {
-          const visible = jobs.list(ctx.sessionId, ctx.familyId).some((j) => j.jobId === jobId)
-          const spillPath = join(config.dataDir, 'spill', `${jobId}.log`)
-          if (!visible || !existsSync(spillPath)) {
-            throw new HarnessError(`No spill output for job: ${jobId}`, 'JOB_NOT_FOUND')
-          }
-          const page = readSpillPage(spillPath, offset ?? 0, maxBytes)
-          return {
-            content: [
-              {
-                type: 'text',
-                text: `Job ${jobId} spill page: raw bytes ${Math.min(offset ?? 0, page.totalBytes)}-${page.nextOffset} of ${page.totalBytes} (next offset: ${page.nextOffset})\n\n${page.text}`,
-              },
-            ],
-            structuredContent: {
-              jobId,
-              text: page.text,
-              nextOffset: page.nextOffset,
-              totalBytes: page.totalBytes,
-              spillPath,
-            },
-          }
-        }
-        const waitArg = parseWaitS(args.wait_s, 0, 45)
-        const waitS = waitArg.seconds
-        if (waitS !== undefined && waitS > 0) {
-          await jobs.wait(jobId, waitS * 1000, ctx.signal, ctx.sessionId, ctx.familyId)
-        }
-        const pollResult = jobs.poll(jobId, offset, maxBytes, ctx.sessionId, ctx.familyId)
-
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Job ${pollResult.view.jobId} status: ${pollResult.view.status} (cursor: ${pollResult.nextOffset})${waitClampNote(waitArg)}\n\n${pollResult.text}`,
-            },
-          ],
-          structuredContent: {
-            job: pollResult.view,
-            text: pollResult.text,
-            nextOffset: pollResult.nextOffset,
-            lossy: pollResult.lossy,
-            ...(pollResult.spillPath ? { spillPath: pollResult.spillPath } : {}),
-          },
-        }
-      }
+      if (action === 'poll') return await pollJob(jobs, config.dataDir, args, ctx)
 
       if (action === 'kill') {
         const jobId = args.job_id
@@ -866,25 +902,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         }
       }
 
-      const list = jobs.list(ctx.sessionId, ctx.familyId)
-      const summary = list
-        .map(
-          (j) => `- [${j.jobId}] ${j.status} (${j.shell}) cwd=${j.cwd} cmd="${j.commandPreview}"`,
-        )
-        .join('\n')
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text:
-              list.length > 0
-                ? `Active/recent jobs in session:\n${summary}`
-                : 'No jobs found in session.',
-          },
-        ],
-        structuredContent: { jobs: list },
-      }
+      return listJobs(jobs, ctx)
     },
   }
 }

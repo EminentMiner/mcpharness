@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -11,6 +12,12 @@ namespace McpJobWrap
     {
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern uint SetErrorMode(uint uMode);
+
+        const uint ES_CONTINUOUS = 0x80000000;
+        const uint ES_SYSTEM_REQUIRED = 0x00000001;
+
+        [DllImport("kernel32.dll")]
+        static extern uint SetThreadExecutionState(uint esFlags);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
@@ -197,7 +204,25 @@ namespace McpJobWrap
                 }
                 return VerifyHandleMode(args[1], args[2]);
             }
+            if (args.Length == 1 && args[0] == "--keep-awake")
+            {
+                return KeepAwakeMode();
+            }
             return JobWrapMode(args);
+        }
+
+        /// <summary>Keeps the system from idling into sleep until stdin closes. The display may still turn off.</summary>
+        static int KeepAwakeMode()
+        {
+            if (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) == 0)
+            {
+                Console.Error.WriteLine("SetThreadExecutionState failed");
+                return 1;
+            }
+            Stream input = Console.OpenStandardInput();
+            byte[] buf = new byte[64];
+            while (input.Read(buf, 0, buf.Length) > 0) { }
+            return 0;
         }
 
         /// <summary>Checks an existing target by handle or verifies the deepest existing parent of a new path.</summary>
@@ -742,16 +767,26 @@ namespace McpJobWrap
                     ulong readBytes = extInfo.IoInfo.ReadBytes;
                     ulong writeBytes = extInfo.IoInfo.WriteBytes;
                     uint totalProcesses = acct.TotalProcesses;
+                    StringBuilder left = new StringBuilder();
+                    if (acct.ActiveProcesses > 0)
+                    {
+                        foreach (string name in ListLeftRunning(hJob))
+                        {
+                            if (left.Length > 0) left.Append(",");
+                            left.Append("\"").Append(EscapeJson(name)).Append("\"");
+                        }
+                    }
 
                     string json = string.Format(
                         CultureInfo.InvariantCulture,
-                        "{{\"totalProcesses\":{0},\"userMs\":{1},\"kernelMs\":{2},\"peakJobMemBytes\":{3},\"readBytes\":{4},\"writeBytes\":{5}}}",
+                        "{{\"totalProcesses\":{0},\"userMs\":{1},\"kernelMs\":{2},\"peakJobMemBytes\":{3},\"readBytes\":{4},\"writeBytes\":{5},\"leftRunning\":[{6}]}}",
                         totalProcesses,
                         userMs,
                         kernelMs,
                         peakJobMemBytes,
                         readBytes,
-                        writeBytes
+                        writeBytes,
+                        left
                     );
 
                     File.WriteAllText(metricsFile, json, new UTF8Encoding(false));
@@ -766,6 +801,41 @@ namespace McpJobWrap
             CloseHandle(hJob);
 
             return (int)exitCode;
+        }
+
+        /// <summary>
+        /// Names of processes still alive in the job after its command finished. Closing the job ends them,
+        /// so the caller has to be told. Waits briefly first, because children often exit just after.
+        /// </summary>
+        static List<string> ListLeftRunning(IntPtr hJob)
+        {
+            List<string> names = new List<string>();
+            System.Threading.Thread.Sleep(150);
+            const int maxPids = 64;
+            int size = 8 + maxPids * IntPtr.Size;
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                uint retLen;
+                // With more than maxPids the call reports ERROR_MORE_DATA but still fills the list.
+                if (!QueryInformationJobObject(hJob, 3, buf, (uint)size, out retLen) && Marshal.GetLastWin32Error() != 234) return names;
+                int count = Math.Min(Marshal.ReadInt32(buf, 4), maxPids);
+                for (int i = 0; i < count; i++)
+                {
+                    try
+                    {
+                        string name = System.Diagnostics.Process.GetProcessById((int)Marshal.ReadIntPtr(buf, 8 + i * IntPtr.Size)).ProcessName;
+                        if (!name.Equals("conhost", StringComparison.OrdinalIgnoreCase)) names.Add(name);
+                    }
+                    catch (ArgumentException) { } // exited meanwhile
+                    catch (InvalidOperationException) { }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+            return names;
         }
 
         static string EscapeArgument(string arg)

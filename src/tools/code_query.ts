@@ -16,11 +16,12 @@ import { basename, extname, join, resolve } from 'node:path'
 import { DatabaseSync, constants as sqliteConstants } from 'node:sqlite'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
-import { gitDiff, gitLog, gitStatus } from '../fs/git.ts'
+import { enclosingRepoRoot, gitDiff, gitLog, gitStatus } from '../fs/git.ts'
 import { resolveInRoots, targetKey } from '../fs/paths.ts'
 import { resolveRgPath, runRgFiles, runRgSearch } from '../fs/rg.ts'
 import { detectAndDecodeText } from '../fs/textio.ts'
 import { computeFileVersionFromBytes } from '../fs/version.ts'
+import type { JobManager } from '../jobs/jobs.ts'
 import { isSecretFile, isSelfProtected } from '../policy/reckless.ts'
 import {
   byteLength,
@@ -33,6 +34,7 @@ import { TextRetainer, truncateWithoutSplittingSurrogatePair } from '../retentio
 import { saveSessionSpill } from '../retention/spill.ts'
 import { loadWorkspaceInstructions } from '../skills/skills.ts'
 import type { PolicyBypassFeature, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
+import { listJobs, pollJob } from './exec.ts'
 
 function detectBinaryMagic(head: Buffer, ext: string): Record<string, unknown> {
   if (
@@ -209,6 +211,7 @@ export interface CodeQueryDeps {
   readonly observations?: FsObservationStore
   readonly spillWriter?: SpillWriter
   readonly policyBypass?: readonly PolicyBypassFeature[]
+  readonly jobs?: JobManager
 }
 
 /**
@@ -737,6 +740,7 @@ const OP_FIELDS: Record<
   git_log: { accepts: ['path', 'rev', 'max_results'], requires: [] },
   sql: { accepts: ['path', 'sql'], requires: ['path', 'sql'] },
   set_cwd: { accepts: ['path'], requires: ['path'] },
+  job: { accepts: ['job_id', 'offset', 'wait_s', 'from_spill'], requires: [] },
 }
 
 /** Rejects fields the op does not accept (a silent ignore would run a wrong query) and missing required fields. */
@@ -791,7 +795,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
     name: 'code_query',
     title: 'Code Query',
     description:
-      'Execute up to 16 read, outline, ripgrep search/glob, or git query operations inside configured roots.',
+      'Execute up to 16 read, outline, ripgrep search/glob, git query, or exec job status/output (op=job) operations. Read-only.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -815,19 +819,38 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
                   'git_log',
                   'sql',
                   'set_cwd',
+                  'job',
                 ],
               },
               path: { type: 'string', description: 'Target file or directory path' },
               sql: { type: 'string', description: 'Read-only SQLite query for op=sql' },
               start_line: { type: 'integer', minimum: 1 },
               end_line: { type: 'integer', minimum: 1 },
-              pattern: { type: 'string' },
-              glob: { type: 'string' },
+              pattern: { type: 'string', description: 'op=search: regex' },
+              glob: { type: 'string', description: 'op=glob/search: file glob' },
               fixed_strings: { type: 'boolean' },
               case_sensitive: { type: 'boolean' },
               rev: { type: 'string' },
               staged: { type: 'boolean' },
               max_results: { type: 'integer', minimum: 1, maximum: 500 },
+              job_id: {
+                type: 'string',
+                description: 'op=job: exec job to read (omit to list)',
+              },
+              offset: {
+                type: 'integer',
+                minimum: 0,
+              },
+              wait_s: {
+                type: 'number',
+                minimum: 0,
+                maximum: 45,
+                description: 'op=job: wait for it to finish',
+              },
+              from_spill: {
+                type: 'boolean',
+                description: 'op=job: page the saved output from offset',
+              },
             },
             required: ['op'],
             additionalProperties: false,
@@ -1200,7 +1223,12 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
 
         if (opType === 'git_status' || opType === 'git_diff' || opType === 'git_log') {
           const pStr = typeof opDef.path === 'string' ? opDef.path : undefined
-          const pathspecs = pStr ? [resolveInRoots(pStr, safeCwd, deps.roots, false)] : undefined
+          const repoRoot = pStr ? undefined : await enclosingRepoRoot(safeCwd, ctx.signal)
+          const pathspecs = pStr
+            ? [resolveInRoots(pStr, safeCwd, deps.roots, false)]
+            : repoRoot
+              ? ['.']
+              : undefined
 
           let rawOut: string
           if (opType === 'git_status') {
@@ -1233,10 +1261,31 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
           )
           return {
             op: opType,
+            ...(repoRoot
+              ? {
+                  note: `${safeCwd} is a subfolder of the repo at ${repoRoot}; only this folder is shown. Pass path=<repo root> for all of it.`,
+                }
+              : {}),
             truncated: bounded.truncated,
             ...(bounded.spillPath ? { spill_path: bounded.spillPath } : {}),
             output: bounded.text,
           }
+        }
+
+        if (opType === 'job') {
+          if (!deps.jobs || !deps.dataDir) {
+            throw new HarnessError('op=job is not available here', 'INVALID_ARGS')
+          }
+          if (opDef.job_id === undefined) {
+            return { op: 'job', ...listJobs(deps.jobs, ctx).structuredContent }
+          }
+          const res = await pollJob(
+            deps.jobs,
+            deps.dataDir,
+            { ...opDef, max_bytes: perOpBudget },
+            ctx,
+          )
+          return { op: 'job', ...res.structuredContent }
         }
 
         if (opType === 'set_cwd') {

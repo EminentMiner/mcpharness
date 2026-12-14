@@ -1143,6 +1143,9 @@ export class BrowserManager {
     readonly data: Buffer
     readonly width: number
     readonly height: number
+    /** Viewport CSS position of the image's top-left corner, and CSS px per image px. */
+    readonly cssOrigin: { readonly x: number; readonly y: number }
+    readonly cssPerPixel: number
   }> {
     const { client, sessionId } = await this.session(args.tabId)
     const vp = this.viewportsByTab.get(sessionId) ?? DEFAULT_VIEWPORT
@@ -1219,6 +1222,11 @@ export class BrowserManager {
       data: buf,
       width: parsedDims?.width ?? vp.width,
       height: parsedDims?.height ?? vp.height,
+      cssOrigin: {
+        x: Math.round((region?.x ?? 0) - (metrics.cssVisualViewport?.pageX ?? 0)),
+        y: Math.round((region?.y ?? 0) - (metrics.cssVisualViewport?.pageY ?? 0)),
+      },
+      cssPerPixel: (region?.width ?? vp.width) / (parsedDims?.width ?? vp.width),
     }
   }
 

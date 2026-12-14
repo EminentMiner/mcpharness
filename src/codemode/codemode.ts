@@ -211,7 +211,8 @@ export class CodeModeManager {
         .map((b) => b.text)
         .join('\n')
 
-      if (res.isError) {
+      // Failing checks are a normal result to a client, but a script relies on `ok` meaning "passed".
+      if (res.isError || res.structuredContent?.allPassed === false) {
         const sc = res.structuredContent
         const code = typeof sc?.code === 'string' ? sc.code : 'TOOL_FAILED'
         const message = text.length > 300 ? `${text.slice(0, 300)}...` : text

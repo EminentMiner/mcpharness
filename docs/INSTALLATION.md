@@ -188,6 +188,7 @@ Set `fullComputerAccess` to `true` and replace the workspace roots with `["*"]`.
 | `browserAllowedLocalPorts` | Set the loopback ports your browser workflows need for local development. |
 | `skillDirs` | Point to extra directories with reusable `SKILL.md` instructions. |
 | `enableCodeMode` | Enabled by default. Set to `false` to disable scripted groups of tool calls. |
+| `keepAwake` | Set to `true` so the PC does not idle into sleep while a client is working. Sleep makes requests hang and then fail with a 502. The PC may sleep again 10 minutes after the last call, once running commands finish (background servers don't count). Closing the lid or choosing Sleep still works. |
 | `publicPort`, `adminPort` | Select different ports if the defaults are busy. Use the new ports in the URLs and commands above. |
 | `approvalTimeoutMs` | Approval wait timeout in milliseconds (default `60000`). Unattended approval-required calls fail fast when no owner dashboard or desktop prompt is active. |
 | `dataDir` | Move runtime data such as the local database, logs, and compiled helpers. The default is `%LOCALAPPDATA%\mcph` on Windows and `~/.mcph` on macOS/Linux. |

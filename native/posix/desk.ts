@@ -558,6 +558,8 @@ async function capture(p: Record<string, unknown>): Promise<Record<string, unkno
           ) {
             continue
           }
+          const query = String(p.query ?? '').toLowerCase()
+          if (query && !`${el.name}\n${el.role}`.toLowerCase().includes(query)) continue
           const ref = `d${elements.length + 1}`
           shot.marks.set(ref, {
             cx: el.x + el.width / 2,

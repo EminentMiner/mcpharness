@@ -34,6 +34,7 @@ export type ErrorCode =
   | 'E_SECURE_DESKTOP'
   | 'E_UIPI_ELEVATED'
   | 'FOCUS_STOLEN'
+  | 'WINDOW_OCCLUDED'
   | 'E_INPUT_PARTIAL'
   | 'IMAGE_TOO_LARGE'
   | 'DESK_DPI_INVALID'
