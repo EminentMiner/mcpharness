@@ -660,6 +660,8 @@ export function createWorkflowTool(
         plan: row?.plan_markdown ?? null,
         steps,
         availableSkills: skills.map((s) => s.name),
+        reminder:
+          'Conventions: batch 3+ calls in one execute_code script; read files with code_query before code_patch; call workflow(action="finish") before your final answer.',
       }
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],

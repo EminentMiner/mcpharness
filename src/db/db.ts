@@ -82,11 +82,14 @@ export class HarnessDb {
             outcome TEXT NOT NULL CHECK (outcome IN ('running','ok','error','cancelled','interrupted')),
             error_code TEXT,
             result_json TEXT,
+            result_bytes INTEGER,
+            raw_bytes INTEGER,
             started_at INTEGER NOT NULL,
             ended_at INTEGER
           ) STRICT;
-          INSERT INTO calls_rebuild SELECT call_id, session_id, tool_name, args_digest, outcome,
-            error_code, result_json, started_at, ended_at FROM calls;
+          INSERT INTO calls_rebuild (call_id, session_id, tool_name, args_digest, outcome, error_code, result_json, started_at, ended_at)
+            SELECT call_id, session_id, tool_name, args_digest, outcome,
+              error_code, result_json, started_at, ended_at FROM calls;
           DROP TABLE calls;
           ALTER TABLE calls_rebuild RENAME TO calls;
           CREATE INDEX IF NOT EXISTS idx_calls_outcome ON calls (outcome);
@@ -98,6 +101,18 @@ export class HarnessDb {
       } finally {
         this.raw.exec('PRAGMA foreign_keys = ON;')
       }
+    }
+    if (userVersion < 3) {
+      const callsCols = this.raw.prepare('PRAGMA table_info(calls)').all() as Array<{
+        name: string
+      }>
+      if (callsCols.length > 0 && !callsCols.some((c) => c.name === 'result_bytes')) {
+        this.raw.exec('ALTER TABLE calls ADD COLUMN result_bytes INTEGER;')
+      }
+      if (callsCols.length > 0 && !callsCols.some((c) => c.name === 'raw_bytes')) {
+        this.raw.exec('ALTER TABLE calls ADD COLUMN raw_bytes INTEGER;')
+      }
+      this.raw.exec('PRAGMA user_version = 3;')
     }
 
     if (dbPath !== ':memory:') {

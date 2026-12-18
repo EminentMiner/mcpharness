@@ -5,6 +5,8 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { HarnessError } from '../errors.ts'
+import { atomicWriteFile } from '../fs/textio.ts'
 import { foldPath } from '../platform.ts'
 
 export interface SkillEntry {
@@ -517,4 +519,35 @@ export function loadGlobalRules(profileDir: string = os.homedir(), maxChars = 60
     break
   }
   return sections.join('\n\n')
+}
+
+export const MCPH_RULES_MAX_BYTES = 256 * 1024
+
+export function mcphRulesPath(dataDir: string): string {
+  return join(dataDir, 'rules.md')
+}
+
+export function loadMcphRules(dataDir: string, maxChars = 4000): string {
+  const path = mcphRulesPath(dataDir)
+  if (!existsSync(path)) return ''
+  try {
+    const text = readFileSync(path, 'utf8').trim()
+    if (!text) return ''
+    return text.length > maxChars
+      ? `${text.slice(0, maxChars - TRUNCATED_MARK.length)}${TRUNCATED_MARK}`
+      : text
+  } catch {
+    return ''
+  }
+}
+
+export async function saveMcphRules(dataDir: string, content: string): Promise<void> {
+  const bytes = Buffer.from(content, 'utf8')
+  if (bytes.byteLength > MCPH_RULES_MAX_BYTES) {
+    throw new HarnessError(
+      `Rules file exceeds ${MCPH_RULES_MAX_BYTES} byte limit (${bytes.byteLength} bytes)`,
+      'FS_TOO_LARGE',
+    )
+  }
+  await atomicWriteFile(mcphRulesPath(dataDir), bytes)
 }

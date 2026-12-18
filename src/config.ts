@@ -7,14 +7,23 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'no
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { HarnessError } from './errors.ts'
+import { atomicWriteFile } from './fs/textio.ts'
 import { IS_WIN } from './platform.ts'
 import {
   type McphConfig,
+  type OutputCompactionMode,
   POLICY_BYPASS_FEATURES,
   type PolicyBypassFeature,
   type PolicyMode,
   type StaticClientConfig,
+  type ToolProfile,
 } from './types.ts'
+
+export const TOOL_PROFILE_EXCLUDED: Record<ToolProfile, ReadonlySet<string>> = {
+  full: new Set(),
+  coding: new Set(['browser', 'look', 'desktop']),
+  web: new Set(['desktop']),
+}
 
 /** Expands %VAR% (Windows style), plus a leading ~ and $VAR / ${VAR} on macOS/Linux. */
 function expandWinEnv(value: string): string {
@@ -94,12 +103,24 @@ function parsePolicyMode(raw: unknown): PolicyMode {
   throw new HarnessError(`Invalid policyMode: ${String(raw)}`, 'INVALID_ARGS')
 }
 
-function parseStaticClients(raw: unknown): readonly StaticClientConfig[] {
-  if (raw === undefined) return []
-  if (!Array.isArray(raw)) {
-    throw new HarnessError('config.staticClients must be an array', 'INVALID_ARGS')
+function parseToolProfile(raw: unknown): ToolProfile {
+  if (raw === undefined) return 'full'
+  if (raw === 'full' || raw === 'coding' || raw === 'web') return raw
+  throw new HarnessError(`Invalid toolProfile: ${String(raw)}`, 'INVALID_ARGS')
+}
+
+function parseOutputCompaction(raw: unknown): OutputCompactionMode {
+  if (raw === undefined) return 'off'
+  if (raw === 'off' || raw === 'on') return raw
+  throw new HarnessError(`Invalid outputCompaction: ${String(raw)}`, 'INVALID_ARGS')
+}
+
+function parseToolNameList(raw: unknown, name: string): readonly string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.some((x) => typeof x !== 'string' || x.trim() === '')) {
+    throw new HarnessError(`config.${name} must be an array of non-empty strings`, 'INVALID_ARGS')
   }
-  return raw as StaticClientConfig[]
+  return [...raw]
 }
 
 const VALID_POLICY_BYPASS: ReadonlySet<string> = new Set(POLICY_BYPASS_FEATURES)
@@ -123,6 +144,14 @@ function parsePolicyBypass(raw: unknown): readonly PolicyBypassFeature[] | undef
     seen.add(item as PolicyBypassFeature)
   }
   return seen.size > 0 ? [...seen] : undefined
+}
+
+function parseStaticClients(raw: unknown): readonly StaticClientConfig[] {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) {
+    throw new HarnessError('config.staticClients must be an array', 'INVALID_ARGS')
+  }
+  return raw as StaticClientConfig[]
 }
 
 function findTailscaleExe(): string | undefined {
@@ -220,10 +249,19 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
     raw = parsed as Record<string, unknown>
   }
 
+  let cliDataDir: string | undefined
+  const ddIdx = argv.indexOf('--data-dir')
+  if (ddIdx >= 0) {
+    const val = argv[ddIdx + 1]
+    if (!val) throw new HarnessError('--data-dir requires a path', 'INVALID_ARGS')
+    cliDataDir = resolve(expandWinEnv(val))
+  }
+
   const dataDir =
-    typeof raw.dataDir === 'string' && raw.dataDir.trim() !== ''
+    cliDataDir ??
+    (typeof raw.dataDir === 'string' && raw.dataDir.trim() !== ''
       ? resolve(expandWinEnv(raw.dataDir))
-      : dataDirDefault
+      : dataDirDefault)
 
   mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   if (!IS_WIN) {
@@ -310,7 +348,54 @@ export function loadConfig(argv: readonly string[] = process.argv.slice(2)): Mcp
     holdMs,
     approvalTimeoutMs,
     enableCodeMode,
+    toolProfile: parseToolProfile(raw.toolProfile),
+    enabledTools: parseToolNameList(raw.enabledTools, 'enabledTools'),
+    disabledTools: parseToolNameList(raw.disabledTools, 'disabledTools'),
+    outputCompaction: parseOutputCompaction(raw.outputCompaction),
+    driftNudges: raw.driftNudges === true,
     keepAwake: raw.keepAwake === true,
+    paused: raw.paused === true,
     policyBypass: parsePolicyBypass(raw.policyBypass),
+    configPath: configPath ?? localConfigPath,
   }
+}
+
+export type LiveConfigPatch = Partial<
+  Pick<
+    McphConfig,
+    | 'policyMode'
+    | 'enableCodeMode'
+    | 'toolProfile'
+    | 'enabledTools'
+    | 'disabledTools'
+    | 'outputCompaction'
+    | 'driftNudges'
+    | 'paused'
+  >
+>
+
+/**
+ * Atomically persist live-toggleable config fields into mcph.config.json (single source of truth)
+ * and update the shared in-memory config object only after the write succeeds.
+ */
+export async function updateConfigValues(
+  config: McphConfig,
+  patch: LiveConfigPatch,
+): Promise<string> {
+  const target = config.configPath ?? join(config.dataDir, 'config.json')
+  let current: Record<string, unknown> = {}
+  if (existsSync(target)) {
+    const parsed: unknown = JSON.parse(readFileSync(target, 'utf8'))
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new HarnessError(`Config file is not a JSON object: ${target}`, 'INVALID_ARGS')
+    }
+    current = { ...(parsed as Record<string, unknown>) }
+  }
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) delete current[k]
+    else current[k] = v
+  }
+  await atomicWriteFile(target, Buffer.from(`${JSON.stringify(current, null, 2)}\n`, 'utf8'))
+  Object.assign(config, patch)
+  return target
 }

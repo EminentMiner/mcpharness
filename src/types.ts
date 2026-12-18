@@ -4,6 +4,10 @@
 
 export type PolicyMode = 'turbo' | 'strict'
 
+export type ToolProfile = 'full' | 'coding' | 'web'
+
+export type OutputCompactionMode = 'off' | 'on'
+
 export const POLICY_BYPASS_FEATURES = [
   'ssh_keys',
   'secret_files',
@@ -42,7 +46,7 @@ export interface McphConfig {
   readonly publicPort: number
   readonly adminPort: number
   readonly tailnetServePort: number
-  readonly policyMode: PolicyMode
+  policyMode: PolicyMode
   readonly dataDir: string
   readonly rgPath?: string
   readonly browserAllowedLocalPorts: readonly number[]
@@ -53,10 +57,17 @@ export interface McphConfig {
   readonly skillDirs?: readonly string[]
   readonly holdMs: number
   readonly approvalTimeoutMs?: number
-  readonly enableCodeMode: boolean
+  enableCodeMode: boolean
+  toolProfile?: ToolProfile
+  enabledTools?: readonly string[]
+  disabledTools?: readonly string[]
+  outputCompaction?: OutputCompactionMode
+  driftNudges?: boolean
   /** Keep the PC from sleeping while a model is working (released after 10 idle minutes). */
   readonly keepAwake?: boolean
+  paused?: boolean
   readonly policyBypass?: readonly PolicyBypassFeature[]
+  readonly configPath?: string
 }
 
 export interface ToolAnnotations {

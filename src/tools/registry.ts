@@ -2,6 +2,7 @@
  * Tool registry and dispatcher for mcph harness.
  */
 
+import { TOOL_PROFILE_EXCLUDED } from '../config.ts'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import type { JobManager } from '../jobs/jobs.ts'
@@ -14,6 +15,22 @@ import { createExecTool } from './exec.ts'
 import { recordActivity, summarizeActivity, touchHandoff } from './handoff.ts'
 import { cleanGeminiToolSchema } from './schema-clean.ts'
 import { validateArgs } from './validate.ts'
+
+const UNKNOWN_TOOL_ALIASES: Readonly<Record<string, string>> = {
+  edit_file: 'code_patch',
+  write_file: 'code_patch',
+  apply_patch: 'code_patch',
+  str_replace: 'code_patch',
+  run_shell: 'exec',
+  shell: 'exec',
+  bash: 'exec',
+  run_command: 'exec',
+  read_file: 'code_query',
+  list_dir: 'code_query',
+  grep: 'code_query',
+  search: 'code_query',
+  glob: 'code_query',
+}
 
 export interface ToolRegistryOptions {
   readonly db: HarnessDb
@@ -30,11 +47,13 @@ export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>()
   private readonly gate: PolicyGate
   private readonly db: HarnessDb
+  private readonly config: McphConfig
   private readonly keepAwake: KeepAwake | undefined
 
   constructor(options: ToolRegistryOptions) {
     this.gate = options.gate
     this.db = options.db
+    this.config = options.config
     if (options.config.keepAwake) {
       this.keepAwake = new KeepAwake({
         jobwrapPath: () => options.jobs.getJobwrapPath(),
@@ -83,7 +102,35 @@ export class ToolRegistry {
   }
 
   /**
-   * List all registered tools with cleaned Gemini schemas.
+   * Returns whether a tool is currently enabled under config profile and enable/disable lists.
+   */
+  isToolEnabled(name: string): boolean {
+    if (name === 'execute_code' && this.config.enableCodeMode === false) return false
+    if (this.config.disabledTools?.includes(name)) return false
+    if (this.config.enabledTools && this.config.enabledTools.length > 0) {
+      return this.config.enabledTools.includes(name)
+    }
+    const profile = this.config.toolProfile ?? 'full'
+    return !TOOL_PROFILE_EXCLUDED[profile].has(name)
+  }
+
+  /**
+   * List all registered tools with their current enabled status (for admin dashboard).
+   */
+  listAllTools(): Array<{
+    readonly name: string
+    readonly title: string
+    readonly enabled: boolean
+  }> {
+    return Array.from(this.tools.values()).map((t) => ({
+      name: t.name,
+      title: t.title,
+      enabled: this.isToolEnabled(t.name),
+    }))
+  }
+
+  /**
+   * List all enabled registered tools with cleaned Gemini schemas.
    */
   listTools() {
     const list: Array<{
@@ -96,6 +143,7 @@ export class ToolRegistry {
     }> = []
 
     for (const tool of this.tools.values()) {
+      if (!this.isToolEnabled(tool.name)) continue
       list.push({
         name: tool.name,
         title: tool.title,
@@ -108,6 +156,24 @@ export class ToolRegistry {
     return list
   }
 
+  private auditRejection(name: string, ctx: ToolContext, code: string, message: string): void {
+    try {
+      this.db
+        .prepare(
+          'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          Date.now(),
+          ctx.sessionId,
+          'agent',
+          'tool:rejected',
+          name,
+          'error',
+          JSON.stringify({ code, message: message.slice(0, 500) }),
+        )
+    } catch {}
+  }
+
   /**
    * Call a registered tool by name with raw arguments, validating schema and dispatching through policy gate.
    */
@@ -115,13 +181,38 @@ export class ToolRegistry {
     this.keepAwake?.touch()
     const tool = this.tools.get(name)
     if (!tool) {
-      const registeredNames = Array.from(this.tools.keys()).sort().join(', ')
-      throw new HarnessError(`Unknown tool: ${name}`, 'INVALID_ARGS', {
-        hint: `Registered tools: [${registeredNames}]. Verify the tool name.`,
+      const enabledNames = Array.from(this.tools.keys())
+        .filter((n) => this.isToolEnabled(n))
+        .sort()
+      const aliasTarget = UNKNOWN_TOOL_ALIASES[name]
+      const aliasHint =
+        aliasTarget && this.tools.has(aliasTarget) && this.isToolEnabled(aliasTarget)
+          ? `Use '${aliasTarget}' instead of '${name}'. Retry with the right tool; don't stop. `
+          : ''
+      const msg = `Unknown tool: ${name}`
+      this.auditRejection(name, ctx, 'INVALID_ARGS', msg)
+      throw new HarnessError(msg, 'INVALID_ARGS', {
+        hint: `${aliasHint}Registered tools: [${enabledNames.join(', ')}]. Verify the tool name.`,
       })
     }
 
-    const validatedArgs = validateArgs(tool.inputSchema, rawArgs, tool.name)
+    if (!this.isToolEnabled(name)) {
+      const msg = `Tool '${name}' is currently disabled by configuration/profile`
+      this.auditRejection(name, ctx, 'TOOL_DISABLED', msg)
+      throw new HarnessError(msg, 'TOOL_DISABLED', {
+        hint: 'Enable the tool in the mcph admin dashboard or mcph.config.json.',
+      })
+    }
+
+    let validatedArgs: Record<string, unknown>
+    try {
+      validatedArgs = validateArgs(tool.inputSchema, rawArgs, tool.name)
+    } catch (err) {
+      const code = err instanceof HarnessError ? err.code : 'INVALID_ARGS'
+      const message = err instanceof Error ? err.message : String(err)
+      this.auditRejection(name, ctx, code, message)
+      throw err
+    }
     const result = await this.gate.dispatchToolCall(tool, validatedArgs, ctx)
     this.recordWorkspaceActivity(name, validatedArgs, result, ctx)
     return result

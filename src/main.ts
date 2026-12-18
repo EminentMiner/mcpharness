@@ -8,9 +8,11 @@ import { pathToFileURL } from 'node:url'
 import { ensureNativeBinary } from '../native/build.ts'
 import { BrowserManager } from './browser/browser.ts'
 import { makeAgentOwnedPortChecker } from './browser/egress.ts'
+import { runDoctor, runInit, runInstallService, runUninstallService } from './cli/ops.ts'
 import { CodeModeManager } from './codemode/codemode.ts'
 import { detectTailscaleHostnameAsync, loadConfig } from './config.ts'
 import { openDatabase } from './db/db.ts'
+import { acquireDataDirLock } from './db/lock.ts'
 import { recoverOnStartup } from './db/recover.ts'
 import { DesktopSidecar } from './desktop/sidecar.ts'
 import { AdminHandler } from './http/admin.ts'
@@ -25,6 +27,7 @@ import { IS_WIN } from './platform.ts'
 import { PolicyGate } from './policy/gate.ts'
 import { cleanOldSpills } from './retention/spill.ts'
 import { discoverSkills } from './skills/skills.ts'
+import { runStdioServer } from './stdio.ts'
 import { createArtifactTool } from './tools/artifact.ts'
 import { createBrowserTool } from './tools/browser.ts'
 import { createCodeModeTool } from './tools/codemode.ts'
@@ -36,13 +39,44 @@ import { createWorkflowTool } from './tools/workflow.ts'
 import type { ToolDefinition } from './types.ts'
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
-  const config = loadConfig(argv)
-  const db = openDatabase(config.dataDir)
-
   // `npm start -- --config X` passes flags with no subcommand: that means start.
   const command = argv[0] === undefined || argv[0].startsWith('-') ? 'start' : argv[0]
 
+  if (command === 'init') {
+    const rootIdx = argv.indexOf('--root')
+    const root = rootIdx >= 0 ? argv[rootIdx + 1] : undefined
+    const res = runInit({ root })
+    console.log(res.text)
+    return
+  }
+
+  if (command === 'install-service' || command === 'uninstall-service') {
+    const dryRun = argv.includes('--dry-run')
+    const cfgIdx = argv.indexOf('--config')
+    const configPath = cfgIdx >= 0 ? argv[cfgIdx + 1] : undefined
+    const opts = {
+      rootDir: resolve(import.meta.dirname, '..'),
+      nodePath: process.execPath,
+      entryPath: resolve(import.meta.dirname, 'main.ts'),
+      ...(configPath ? { configPath: resolve(configPath) } : {}),
+      dryRun,
+    }
+    const out = command === 'install-service' ? runInstallService(opts) : runUninstallService(opts)
+    console.log(out)
+    return
+  }
+
+  const config = loadConfig(argv)
+
+  if (command === 'doctor') {
+    const res = await runDoctor(config)
+    console.log(res.text)
+    if (!res.ok) process.exit(1)
+    return
+  }
+
   if (command === 'admin-link') {
+    const db = openDatabase(config.dataDir)
     const linkInfo = AdminHandler.createBootstrapLink(db, config.adminPort)
     console.log(linkInfo.url)
     db.close()
@@ -54,7 +88,6 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       console.log(
         'Supervised launcher.exe is Windows-only; use systemd/launchd or `npm start` on POSIX.',
       )
-      db.close()
       return
     }
     const launcherCs = resolve(import.meta.dirname, '../native/launcher.cs')
@@ -72,11 +105,24 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     console.log(
       `mcph launcher started (pid ${child.pid ?? 'unknown'}). Logs: ${join(config.dataDir, 'logs')}`,
     )
-    db.close()
+    return
+  }
+
+  if (command === 'stdio') {
+    const lock = acquireDataDirLock(config.dataDir, { mode: 'stdio' })
+    process.on('exit', () => lock.release())
+    const db = openDatabase(config.dataDir)
+    await runStdioServer(config, db, lock)
     return
   }
 
   if (command === 'start' || command === '') {
+    const lock = acquireDataDirLock(config.dataDir, {
+      mode: 'http',
+      publicPort: config.publicPort,
+    })
+    process.on('exit', () => lock.release())
+    const db = openDatabase(config.dataDir)
     const jobwrapCs = resolve(import.meta.dirname, '../native/jobwrap.cs')
     const jobwrapExe = ensureNativeBinary('jobwrap', [jobwrapCs], { dataDir: config.dataDir })
 
@@ -100,9 +146,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       dataDir: config.dataDir,
       adminPort: config.adminPort,
     })
-    const codeModeManager = config.enableCodeMode
-      ? new CodeModeManager({ holdMs: config.holdMs })
-      : null
+    const codeModeManager = new CodeModeManager({ holdMs: config.holdMs })
 
     const extraTools: ToolDefinition[] = [
       createHostTool(config, db),
@@ -122,15 +166,13 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       }),
     ]
     const registry = new ToolRegistry({ db, config, jobs, gate, extraTools })
-    if (codeModeManager) {
-      registry.register(
-        createCodeModeTool(
-          codeModeManager,
-          async (toolName, args, ctx) => await registry.callTool(toolName, args, ctx),
-          () => registry.listTools(),
-        ),
-      )
-    }
+    registry.register(
+      createCodeModeTool(
+        codeModeManager,
+        async (toolName, args, ctx) => await registry.callTool(toolName, args, ctx),
+        () => registry.listTools(),
+      ),
+    )
 
     const oauth = new OAuthService({
       db,
@@ -148,15 +190,19 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     })
     const skills = discoverSkills(config.skillDirs, config.defaultCwd)
 
+    let mcpHandler!: McpHandler
     adminHandler = new AdminHandler({
       db,
       adminPort: config.adminPort,
       gate,
       oauth,
       jobs,
+      config,
+      registry,
+      onToolsChanged: () => mcpHandler.notifyToolsListChanged(),
     })
 
-    const mcpHandler = new McpHandler({
+    mcpHandler = new McpHandler({
       db,
       config,
       oauth,
@@ -214,6 +260,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       await desktopSidecar.dispose()
       await jobs.dispose()
       db.close()
+      lock.release()
       process.exit(0)
     }
 
@@ -223,7 +270,6 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   console.error(`Unknown command: ${command}`)
-  db.close()
   process.exit(1)
 }
 

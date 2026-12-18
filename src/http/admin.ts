@@ -3,11 +3,24 @@
  */
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { join } from 'node:path'
+import { type LiveConfigPatch, updateConfigValues } from '../config.ts'
 import type { HarnessDb } from '../db/db.ts'
 import { HarnessError } from '../errors.ts'
 import type { JobManager } from '../jobs/jobs.ts'
 import type { PolicyGate } from '../policy/gate.ts'
+import {
+  discoverSkills,
+  loadGlobalRules,
+  loadWorkspaceInstructions,
+  MCPH_RULES_MAX_BYTES,
+  mcphRulesPath,
+  saveMcphRules,
+} from '../skills/skills.ts'
+import type { ToolRegistry } from '../tools/registry.ts'
+import type { McphConfig } from '../types.ts'
 import { readBody } from './body.ts'
 import type { OAuthService } from './oauth.ts'
 import { renderDashboardPage, renderLoginPage } from './pages.ts'
@@ -65,6 +78,9 @@ export class AdminHandler {
   private gate: PolicyGate
   private oauth: OAuthService
   private jobs: JobManager
+  private config?: McphConfig
+  private registry?: ToolRegistry
+  private onToolsChanged?: () => void
 
   constructor(options: {
     readonly db: HarnessDb
@@ -73,6 +89,9 @@ export class AdminHandler {
     readonly oauth: OAuthService
     readonly jobs: JobManager
     readonly sessionTtlMs?: number
+    readonly config?: McphConfig
+    readonly registry?: ToolRegistry
+    readonly onToolsChanged?: () => void
   }) {
     this.sessionTtlMs = options.sessionTtlMs ?? SESSION_TTL_MS
     this.db = options.db
@@ -80,6 +99,9 @@ export class AdminHandler {
     this.gate = options.gate
     this.oauth = options.oauth
     this.jobs = options.jobs
+    this.config = options.config
+    this.registry = options.registry
+    this.onToolsChanged = options.onToolsChanged
     this.ensureMetaSecrets()
   }
 
@@ -194,18 +216,20 @@ export class AdminHandler {
     }
   }
 
-  private async parseBody(req: IncomingMessage): Promise<Record<string, string>> {
+  private async parseBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     const body = await readBody(req, ADMIN_BODY_MAX)
     const contentType = req.headers['content-type'] ?? ''
     if (contentType.includes('application/json')) {
       try {
         const parsed = JSON.parse(body || '{}')
-        return typeof parsed === 'object' && parsed !== null ? parsed : {}
+        return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {}
       } catch {
         return {}
       }
     }
-    const result: Record<string, string> = {}
+    const result: Record<string, unknown> = {}
     for (const [k, v] of new URLSearchParams(body).entries()) result[k] = v
     return result
   }
@@ -241,6 +265,94 @@ export class AdminHandler {
     }
   }
 
+  private currentSettings(): Record<string, unknown> | null {
+    if (!this.config) return null
+    return {
+      policyMode: this.config.policyMode,
+      enableCodeMode: this.config.enableCodeMode,
+      toolProfile: this.config.toolProfile ?? 'full',
+      disabledTools: [...(this.config.disabledTools ?? [])],
+      outputCompaction: this.config.outputCompaction ?? 'off',
+      driftNudges: this.config.driftNudges === true,
+      paused: this.config.paused === true,
+      policyBypass: [...(this.config.policyBypass ?? [])],
+      tools: this.registry?.listAllTools() ?? [],
+    }
+  }
+
+  private currentRulesSnapshot(): Record<string, unknown> | null {
+    if (!this.config) return null
+    const rulesPath = mcphRulesPath(this.config.dataDir)
+    let customRules = ''
+    try {
+      if (existsSync(rulesPath)) customRules = readFileSync(rulesPath, 'utf8')
+    } catch {}
+    const globalRules = loadGlobalRules()
+    const workspaceRules = loadWorkspaceInstructions(
+      [this.config.defaultCwd ?? process.cwd()],
+      2500,
+    )
+    const skills = discoverSkills(this.config.skillDirs, this.config.defaultCwd).map((s) => ({
+      name: s.name,
+      description: s.description,
+      sourcePath: s.sourcePath,
+    }))
+    return { customRules, rulesPath, globalRules, workspaceRules, skills }
+  }
+
+  private buildMetrics(): Record<string, unknown> {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS totalCalls,
+           COALESCE(SUM(raw_bytes), 0) AS totalRawBytes,
+           COALESCE(SUM(result_bytes), 0) AS totalResultBytes,
+           COALESCE(SUM(CASE WHEN raw_bytes IS NOT NULL AND result_bytes IS NOT NULL AND raw_bytes > result_bytes THEN raw_bytes - result_bytes ELSE 0 END), 0) AS bytesSaved,
+           SUM(CASE WHEN tool_name = 'execute_code' THEN 1 ELSE 0 END) AS codeModeRuns,
+           SUM(CASE WHEN call_id LIKE '%:cm_%' THEN 1 ELSE 0 END) AS codeModeInnerCalls
+         FROM calls`,
+      )
+      .get() as {
+      totalCalls?: number
+      totalRawBytes?: number
+      totalResultBytes?: number
+      bytesSaved?: number
+      codeModeRuns?: number
+      codeModeInnerCalls?: number
+    }
+    let spillFiles = 0
+    let spillBytes = 0
+    if (this.config) {
+      const spillDir = join(this.config.dataDir, 'spill')
+      try {
+        if (existsSync(spillDir)) {
+          for (const name of readdirSync(spillDir)) {
+            try {
+              const st = statSync(join(spillDir, name))
+              if (st.isFile()) {
+                spillFiles++
+                spillBytes += st.size
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+    const cmRuns = Number(row?.codeModeRuns ?? 0)
+    const cmInner = Number(row?.codeModeInnerCalls ?? 0)
+    return {
+      totalCalls: Number(row?.totalCalls ?? 0),
+      totalRawBytes: Number(row?.totalRawBytes ?? 0),
+      totalResultBytes: Number(row?.totalResultBytes ?? 0),
+      bytesSaved: Number(row?.bytesSaved ?? 0),
+      spillFiles,
+      spillBytes,
+      codeModeRuns: cmRuns,
+      codeModeInnerCalls: cmInner,
+      avgInnerCallsPerCodeMode: cmRuns > 0 ? Number((cmInner / cmRuns).toFixed(2)) : 0,
+    }
+  }
+
   /** Everything the dashboard shows. Large columns (call results, plan markdown) are deliberately left out. */
   private buildState(): Record<string, unknown> {
     const all = (sql: string): unknown[] => this.db.prepare(sql).all()
@@ -273,12 +385,15 @@ export class AdminHandler {
           WHERE closed_at IS NULL ORDER BY last_seen_at DESC`,
       ),
       recentCalls: all(
-        `SELECT call_id, session_id, tool_name, outcome, error_code, started_at, ended_at
+        `SELECT call_id, session_id, tool_name, outcome, error_code, result_bytes, raw_bytes, started_at, ended_at
            FROM calls ORDER BY started_at DESC LIMIT 30`,
       ),
       recentAudit: all('SELECT * FROM audit ORDER BY ts DESC LIMIT 30'),
       jobs: this.jobs.list(),
       handoffs,
+      settings: this.currentSettings(),
+      metrics: this.buildMetrics(),
+      rules: this.currentRulesSnapshot(),
     }
   }
 
@@ -362,7 +477,7 @@ export class AdminHandler {
 
     if (pathname === '/login' && method === 'POST') {
       const body = await this.parseBody(req)
-      if (this.consumeBootstrapToken(body.token)) {
+      if (this.consumeBootstrapToken(typeof body.token === 'string' ? body.token : undefined)) {
         const signed = this.createSession()
         res.writeHead(302, {
           'Set-Cookie': this.sessionCookieHeader(signed, req),
@@ -442,12 +557,62 @@ export class AdminHandler {
       return
     }
 
-    let postBody: Record<string, string> = {}
+    if (pathname === '/api/rules' && method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(this.currentRulesSnapshot() ?? {}))
+      return
+    }
+
+    if (pathname === '/api/audit/export' && method === 'GET') {
+      const format = urlObj.searchParams.get('format') === 'csv' ? 'csv' : 'json'
+      const rows = this.db
+        .prepare(
+          'SELECT audit_id, ts, session_id, actor, action, target, outcome, detail_json FROM audit ORDER BY ts DESC LIMIT 5000',
+        )
+        .all() as Array<Record<string, unknown>>
+      if (format === 'csv') {
+        const csvCell = (val: unknown): string => {
+          const s = val === null || val === undefined ? '' : String(val)
+          const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s
+          return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe
+        }
+        const headers = [
+          'audit_id',
+          'ts',
+          'session_id',
+          'actor',
+          'action',
+          'target',
+          'outcome',
+          'detail_json',
+        ]
+        const lines = [
+          headers.join(','),
+          ...rows.map((r) => headers.map((h) => csvCell(r[h])).join(',')),
+        ]
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="mcph-audit.csv"',
+          'Cache-Control': 'no-store',
+        })
+        res.end(lines.join('\r\n'))
+        return
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="mcph-audit.json"',
+        'Cache-Control': 'no-store',
+      })
+      res.end(JSON.stringify(rows, null, 2))
+      return
+    }
+
+    let postBody: Record<string, unknown> = {}
     if (method === 'POST') {
       postBody = await this.parseBody(req)
       const csrfHeader =
         typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : undefined
-      const csrfBody = postBody['_csrf']
+      const csrfBody = typeof postBody['_csrf'] === 'string' ? postBody['_csrf'] : undefined
       if (!this.verifyCsrfToken(csrfHeader ?? csrfBody, sessionCookie)) {
         res.writeHead(403, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'INVALID_CSRF' }))
@@ -456,7 +621,7 @@ export class AdminHandler {
     }
 
     if (pathname === '/api/oauth/consent' && method === 'POST') {
-      const txId = postBody['tx_id'] ?? ''
+      const txId = typeof postBody['tx_id'] === 'string' ? postBody['tx_id'] : ''
       const decision = postBody['decision']
       if (decision !== 'approve' && decision !== 'deny') {
         res.writeHead(400, { 'Content-Type': 'application/json' })
@@ -519,6 +684,150 @@ export class AdminHandler {
         if (!(err instanceof HarnessError)) throw err
         this.respondAction(req, res, 404, 'NOT_FOUND')
       }
+      return
+    }
+
+    if (pathname === '/api/settings' && method === 'POST') {
+      if (!this.config) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'SETTINGS_UNAVAILABLE' }))
+        return
+      }
+      const patch: LiveConfigPatch = {}
+      let toolsChanged = false
+      if (postBody.policyMode !== undefined) {
+        if (postBody.policyMode !== 'turbo' && postBody.policyMode !== 'strict') {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'INVALID_POLICY_MODE' }))
+          return
+        }
+        patch.policyMode = postBody.policyMode
+      }
+      if (postBody.enableCodeMode !== undefined) {
+        if (typeof postBody.enableCodeMode !== 'boolean') {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'INVALID_ENABLE_CODE_MODE' }))
+          return
+        }
+        if (postBody.enableCodeMode !== this.config.enableCodeMode) toolsChanged = true
+        patch.enableCodeMode = postBody.enableCodeMode
+      }
+      if (postBody.toolProfile !== undefined) {
+        if (
+          postBody.toolProfile !== 'full' &&
+          postBody.toolProfile !== 'coding' &&
+          postBody.toolProfile !== 'web'
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'INVALID_TOOL_PROFILE' }))
+          return
+        }
+        if (postBody.toolProfile !== (this.config.toolProfile ?? 'full')) toolsChanged = true
+        patch.toolProfile = postBody.toolProfile
+      }
+      if (postBody.disabledTools !== undefined) {
+        if (
+          !Array.isArray(postBody.disabledTools) ||
+          postBody.disabledTools.some((x) => typeof x !== 'string' || x.trim() === '')
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'INVALID_DISABLED_TOOLS' }))
+          return
+        }
+        toolsChanged = true
+        patch.disabledTools = [...postBody.disabledTools]
+      }
+      if (postBody.outputCompaction !== undefined) {
+        if (postBody.outputCompaction !== 'off' && postBody.outputCompaction !== 'on') {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'INVALID_OUTPUT_COMPACTION' }))
+          return
+        }
+        patch.outputCompaction = postBody.outputCompaction
+      }
+      if (postBody.driftNudges !== undefined) {
+        if (typeof postBody.driftNudges !== 'boolean') {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'INVALID_DRIFT_NUDGES' }))
+          return
+        }
+        patch.driftNudges = postBody.driftNudges
+      }
+      await updateConfigValues(this.config, patch)
+      this.db
+        .prepare(
+          'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(Date.now(), null, 'admin', 'config:update', 'settings', 'ok', JSON.stringify(patch))
+      if (toolsChanged) this.onToolsChanged?.()
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ success: true, settings: this.currentSettings() }))
+      return
+    }
+
+    if (pathname === '/api/control/pause' && method === 'POST') {
+      if (!this.config) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'SETTINGS_UNAVAILABLE' }))
+        return
+      }
+      if (typeof postBody.paused !== 'boolean') {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'INVALID_PAUSED' }))
+        return
+      }
+      const paused = postBody.paused
+      await updateConfigValues(this.config, { paused })
+      if (paused) await this.jobs.dispose()
+      this.db
+        .prepare(
+          'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          Date.now(),
+          null,
+          'admin',
+          paused ? 'control:pause' : 'control:resume',
+          'all_tools',
+          'ok',
+          JSON.stringify({ paused }),
+        )
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ success: true, paused }))
+      return
+    }
+
+    if (pathname === '/api/rules' && method === 'POST') {
+      if (!this.config) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'RULES_UNAVAILABLE' }))
+        return
+      }
+      const rawContent =
+        typeof postBody.content === 'string'
+          ? postBody.content
+          : typeof postBody.rules === 'string'
+            ? postBody.rules
+            : undefined
+      if (rawContent === undefined) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'INVALID_RULES' }))
+        return
+      }
+      const bytes = Buffer.byteLength(rawContent, 'utf8')
+      if (bytes > MCPH_RULES_MAX_BYTES) {
+        res.writeHead(413, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'RULES_TOO_LARGE', maxBytes: MCPH_RULES_MAX_BYTES }))
+        return
+      }
+      await saveMcphRules(this.config.dataDir, rawContent)
+      this.db
+        .prepare(
+          'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(Date.now(), null, 'admin', 'rules:update', 'rules.md', 'ok', JSON.stringify({ bytes }))
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ success: true, bytes }))
       return
     }
 

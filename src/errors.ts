@@ -48,6 +48,8 @@ export type ErrorCode =
   | 'AMBIGUOUS_WORKSPACE'
   | 'CALL_INTERRUPTED'
   | 'CALL_CANCELLED'
+  | 'TOOL_DISABLED'
+  | 'PAUSED'
   | 'INTERNAL'
 
 export interface HarnessErrorOptions {

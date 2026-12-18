@@ -159,6 +159,12 @@ export class PolicyGate {
     rawArgs: Record<string, unknown>,
     ctx: ToolContext,
   ): Promise<ToolResult> {
+    if (this.config.paused === true) {
+      throw new HarnessError('All tools are paused by the owner in the admin console.', 'PAUSED', {
+        hint: 'Ask the owner to resume tools in the mcph admin dashboard.',
+      })
+    }
+
     const wfRow = this.db
       .prepare('SELECT plan_mode FROM session_workflow WHERE session_id = ?')
       .get(ctx.sessionId) as { readonly plan_mode?: number } | undefined
@@ -482,11 +488,19 @@ export class PolicyGate {
     try {
       const res = await tool.execute(rawArgs, ctx)
       const endedAt = Date.now()
+      const resultBytes = res.content.reduce(
+        (sum, b) => sum + (b.type === 'text' ? Buffer.byteLength(b.text, 'utf8') : 0),
+        0,
+      )
+      const rawBytes =
+        typeof res.structuredContent?.rawBytes === 'number'
+          ? res.structuredContent.rawBytes
+          : resultBytes
       this.db.tx(() => {
         const updateCall = this.db.prepare(
-          'UPDATE calls SET outcome = ?, result_json = NULL, ended_at = ? WHERE call_id = ?',
+          'UPDATE calls SET outcome = ?, result_json = NULL, result_bytes = ?, raw_bytes = ?, ended_at = ? WHERE call_id = ?',
         )
-        updateCall.run('ok', endedAt, ctx.callId)
+        updateCall.run('ok', resultBytes, rawBytes, endedAt, ctx.callId)
 
         const auditStmt = this.db.prepare(
           'INSERT INTO audit (ts, session_id, actor, action, target, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)',

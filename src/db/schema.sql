@@ -85,6 +85,8 @@ CREATE TABLE IF NOT EXISTS calls (
   outcome TEXT NOT NULL CHECK (outcome IN ('running','ok','error','cancelled','interrupted')),
   error_code TEXT,
   result_json TEXT,
+  result_bytes INTEGER,
+  raw_bytes INTEGER,
   started_at INTEGER NOT NULL,
   ended_at INTEGER
 ) STRICT;

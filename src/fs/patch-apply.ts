@@ -138,6 +138,7 @@ export function formatNoMatchFailure(filePath: string, failure: HunkApplyFailure
   if (failure.closestMatch) {
     msg += `\nClosest match in file (score ${failure.closestMatch.score}, lines ${failure.closestMatch.startLine}-${failure.closestMatch.endLine}):\n${failure.closestMatch.snippet}`
   }
+  msg += '\nIf hunks keep failing, rewrite the whole file with code_patch files:[{path,content}].'
   return msg
 }
 

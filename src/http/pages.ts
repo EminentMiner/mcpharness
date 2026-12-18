@@ -306,6 +306,18 @@ dialog p { color: var(--muted); font-size: var(--fs-sm); margin-bottom: var(--s5
 
 .toast { position: fixed; left: 50%; bottom: var(--s5); transform: translateX(-50%); z-index: 40; max-width: calc(100vw - 2rem); padding: var(--s2) var(--s4); border-radius: var(--r-ctl); background: var(--text); color: var(--bg); font-size: var(--fs-sm); font-weight: 500; }
 .toast.err { background: var(--danger-solid); color: #fff; }
+.ctl-grid { display: grid; gap: var(--s4); padding: var(--s4); }
+.ctl-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); }
+.ctl-row label { display: inline-flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); margin: 0; }
+.ctl-row select { min-height: 2rem; padding: 0 var(--s2); font: var(--fs-sm) var(--sans); color: var(--text); background: var(--bg); border: var(--bw) solid var(--border-strong); border-radius: var(--r-ctl); }
+.tool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: var(--s2); }
+.tool-chk { display: flex; align-items: center; gap: var(--s2); font-size: var(--fs-sm); padding: var(--s1) var(--s2); border: var(--bw) solid var(--border); border-radius: var(--r-ctl); background: var(--bg); }
+.metrics-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: var(--s3); margin-bottom: var(--s4); }
+.metric-card { background: var(--surface); border: var(--bw) solid var(--border); border-radius: var(--r-box); padding: var(--s3); }
+.metric-card .lbl { font-size: var(--fs-xs); color: var(--muted); }
+.metric-card .val { font-size: var(--fs-lg); font-weight: 600; font-variant-numeric: tabular-nums; }
+.rules-box { width: 100%; min-height: 10rem; padding: var(--s3); font: var(--fs-sm) var(--mono); color: var(--text); background: var(--bg); border: var(--bw) solid var(--border-strong); border-radius: var(--r-ctl); resize: vertical; }
+.rules-pre { margin-top: var(--s2); padding: var(--s3); font: var(--fs-xs) var(--mono); background: var(--bg); border: var(--bw) solid var(--border); border-radius: var(--r-ctl); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
 
 @media (max-width: 56rem) {
   .shell { grid-template-columns: minmax(0, 1fr); padding: var(--s4); gap: var(--s4); }
@@ -712,6 +724,70 @@ function render(s) {
   reconcile($('#workspaces'), s.handoffs, function (w) { return w.workspace; }, buildWorkspace);
   $('#workspaces-empty').hidden = s.handoffs.length > 0;
 
+  var st = s.settings;
+  var secCtl = $('#sec-controls');
+  if (secCtl) {
+    secCtl.hidden = !st;
+    if (st) {
+      var pauseBtn = $('#pause-btn');
+      var pauseBadge = $('#pause-badge');
+      pauseBtn.textContent = st.paused ? 'Resume all tools' : 'Pause all tools';
+      pauseBtn.className = st.paused ? 'btn btn-primary' : 'btn btn-danger';
+      pauseBadge.textContent = st.paused ? 'Paused' : 'Active';
+      pauseBadge.className = st.paused ? 'badge danger' : 'badge ok';
+      if (document.activeElement !== $('#set-policy')) $('#set-policy').value = st.policyMode || 'turbo';
+      if (document.activeElement !== $('#set-profile')) $('#set-profile').value = st.toolProfile || 'full';
+      $('#set-codemode').checked = !!st.enableCodeMode;
+      if (document.activeElement !== $('#set-compact')) $('#set-compact').value = st.outputCompaction || 'off';
+      $('#set-drift').checked = !!st.driftNudges;
+      reconcile($('#tool-toggles'), st.tools || [], function (t) { return t.name; }, function (t) {
+        var disabled = (st.disabledTools || []).indexOf(t.name) >= 0;
+        var cb = h('input', { type: 'checkbox', 'data-tool': t.name });
+        cb.checked = !disabled;
+        cb.addEventListener('change', function () {
+          var next = (st.disabledTools || []).filter(function (x) { return x !== t.name; });
+          if (!cb.checked) next.push(t.name);
+          act(cb, '/api/settings', { disabledTools: next }, t.name + (cb.checked ? ' enabled' : ' disabled'));
+        });
+        return h('label', { class: 'tool-chk' }, cb, h('span', { class: 'mono' }, t.name));
+      });
+    }
+  }
+
+  var mt = s.metrics;
+  var strip = $('#metrics-strip');
+  if (strip) {
+    strip.hidden = !mt;
+    if (mt) {
+      $('#m-calls').textContent = String(mt.totalCalls || 0);
+      $('#m-saved').textContent = String(mt.bytesSaved || 0) + ' B';
+      $('#m-spill').textContent = String(mt.spillBytes || 0) + ' B (' + String(mt.spillFiles || 0) + ')';
+      $('#m-cm').textContent = String(mt.avgInnerCallsPerCodeMode || 0) + ' / run';
+    }
+  }
+
+  var rl = s.rules;
+  var secRules = $('#sec-rules');
+  if (secRules) {
+    secRules.hidden = !rl;
+    if (rl) {
+      var ed = $('#rules-editor');
+      if (firstRender || (document.activeElement !== ed && !ed.dataset.dirty)) {
+        ed.value = rl.customRules || '';
+      }
+      $('#rules-global').textContent = rl.globalRules || '(none)';
+      $('#rules-ws').textContent = rl.workspaceRules || '(none)';
+      var sk = rl.skills || [];
+      reconcile($('#skills-list'), sk, function (x) { return x.name; }, function (x) {
+        return h('tr', null,
+          h('td', { class: 'mono' }, x.name),
+          h('td', null, x.description),
+          h('td', { class: 'trunc mono', title: x.sourcePath }, x.sourcePath));
+      });
+      toggle('#skills-empty', '#skills-wrap', sk.length);
+    }
+  }
+
   setCount('decisions', nDecide, true);
   setCount('connections', s.families.length);
   setCount('jobs', running);
@@ -768,6 +844,73 @@ $('#kill-all').addEventListener('click', function (ev) {
   confirmAction('Kill all running jobs?', 'Every running background job and its process tree is terminated.', 'Kill all jobs')
     .then(function (ok) { if (ok) act(btn, '/api/jobs/kill-all', {}, 'All jobs killed'); });
 });
+if ($('#pause-btn')) {
+  $('#pause-btn').addEventListener('click', function (ev) {
+    var btn = ev.currentTarget;
+    var next = !(last && last.settings && last.settings.paused);
+    act(btn, '/api/control/pause', { paused: next }, next ? 'All tools paused' : 'Tools resumed');
+  });
+}
+if ($('#set-policy')) {
+  $('#set-policy').addEventListener('change', function (ev) {
+    act(ev.currentTarget, '/api/settings', { policyMode: ev.currentTarget.value }, 'Policy mode updated');
+  });
+}
+if ($('#set-profile')) {
+  $('#set-profile').addEventListener('change', function (ev) {
+    act(ev.currentTarget, '/api/settings', { toolProfile: ev.currentTarget.value }, 'Tool profile updated');
+  });
+}
+if ($('#set-codemode')) {
+  $('#set-codemode').addEventListener('change', function (ev) {
+    act(ev.currentTarget, '/api/settings', { enableCodeMode: ev.currentTarget.checked }, 'Code Mode updated');
+  });
+}
+if ($('#set-compact')) {
+  $('#set-compact').addEventListener('change', function (ev) {
+    act(ev.currentTarget, '/api/settings', { outputCompaction: ev.currentTarget.value }, 'Output compaction updated');
+  });
+}
+if ($('#set-drift')) {
+  $('#set-drift').addEventListener('change', function (ev) {
+    act(ev.currentTarget, '/api/settings', { driftNudges: ev.currentTarget.checked }, 'Drift nudges updated');
+  });
+}
+if ($('#rules-editor')) {
+  $('#rules-editor').addEventListener('input', function (ev) { ev.currentTarget.dataset.dirty = '1'; });
+  $('#rules-save').addEventListener('click', function (ev) {
+    var ed = $('#rules-editor');
+    act(ev.currentTarget, '/api/rules', { content: ed.value }, 'mcph rules saved').then(function () { delete ed.dataset.dirty; });
+  });
+  $('#rules-export-md').addEventListener('click', function () {
+    var blob = new Blob([$('#rules-editor').value], { type: 'text/markdown;charset=utf-8' });
+    var a = h('a', { href: URL.createObjectURL(blob), download: 'mcph-rules.md' });
+    a.click();
+  });
+  $('#rules-export-json').addEventListener('click', function () {
+    var blob = new Blob([JSON.stringify({ rules: $('#rules-editor').value }, null, 2)], { type: 'application/json' });
+    var a = h('a', { href: URL.createObjectURL(blob), download: 'mcph-rules.json' });
+    a.click();
+  });
+  $('#rules-import-btn').addEventListener('click', function () { $('#rules-import-file').click(); });
+  $('#rules-import-file').addEventListener('change', function (ev) {
+    var f = ev.currentTarget.files && ev.currentTarget.files[0];
+    if (!f) return;
+    if (f.size > 262144) { toast('Import rejected: file exceeds 256 KB limit.', true); return; }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var text = String(reader.result || '');
+      if (f.name.toLowerCase().endsWith('.json')) {
+        try { var j = JSON.parse(text); if (typeof j.rules === 'string') text = j.rules; } catch (e) { toast('Invalid JSON rules file.', true); return; }
+      }
+      var ed = $('#rules-editor');
+      ed.value = text;
+      ed.dataset.dirty = '1';
+      toast('Loaded into editor. Click Save rules to apply.');
+    };
+    reader.readAsText(f);
+  });
+}
 document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
 try {
   var es = new EventSource('/api/events');
@@ -833,10 +976,12 @@ export function renderLoginPage(options: LoginPageOptions): string {
 
 const NAV: ReadonlyArray<readonly [string, string]> = [
   ['decisions', 'Needs your decision'],
+  ['controls', 'Controls'],
   ['connections', 'Connections'],
   ['activity', 'Activity'],
   ['jobs', 'Jobs'],
   ['workspaces', 'Workspaces'],
+  ['rules', 'Rules & Skills'],
 ]
 
 const th = (label: string, cls = '') =>
@@ -910,6 +1055,20 @@ export function renderDashboardPage(options: DashboardPageOptions): string {
         </div>
       </section>
 
+      <section id="sec-controls" aria-labelledby="h-controls" hidden>
+        <div class="sec-head"><h2 id="h-controls">Controls</h2><span class="sec-note">Changes apply immediately and persist to mcph.config.json.</span><span class="grow"></span><span id="pause-badge" class="badge ok">Active</span><button type="button" class="btn btn-danger" id="pause-btn">Pause all tools</button></div>
+        <div class="panel ctl-grid">
+          <div class="ctl-row">
+            <label>Policy mode <select id="set-policy"><option value="turbo">turbo</option><option value="strict">strict</option></select></label>
+            <label>Tool profile <select id="set-profile"><option value="full">full</option><option value="coding">coding</option><option value="web">web</option></select></label>
+            <label>Output compaction <select id="set-compact"><option value="off">off</option><option value="on">on</option></select></label>
+            <label><input type="checkbox" id="set-codemode"> Code Mode</label>
+            <label><input type="checkbox" id="set-drift"> Drift nudges</label>
+          </div>
+          <div class="tool-grid" id="tool-toggles"></div>
+        </div>
+      </section>
+
       <section id="sec-connections" aria-labelledby="h-connections">
         <div class="sec-head"><h2 id="h-connections">Connections</h2><span class="sec-note">One grant per connected account. Revoking cuts it off immediately.</span></div>
         ${tableBlock('families', 'Active grants', [th('Account'), th('Client'), th('Connected'), th('Last activity'), th('Sessions', 'num'), th('<span class="sr-only">Actions</span>', 'act')].join(''), 'Accounts that connect through OAuth will be listed here.')}
@@ -918,7 +1077,13 @@ export function renderDashboardPage(options: DashboardPageOptions): string {
       </section>
 
       <section id="sec-activity" aria-labelledby="h-activity">
-        <div class="sec-head"><h2 id="h-activity">Activity</h2><span class="sec-note">Most recent first.</span></div>
+        <div class="sec-head"><h2 id="h-activity">Activity</h2><span class="sec-note">Most recent first.</span><span class="grow"></span><a class="btn" href="/api/audit/export?format=json">Export JSON</a><a class="btn" href="/api/audit/export?format=csv">Export CSV</a></div>
+        <div class="metrics-strip" id="metrics-strip" hidden>
+          <div class="metric-card"><div class="lbl">Total calls</div><div class="val" id="m-calls">0</div></div>
+          <div class="metric-card"><div class="lbl">Compaction saved</div><div class="val" id="m-saved">0 B</div></div>
+          <div class="metric-card"><div class="lbl">Spill storage</div><div class="val" id="m-spill">0 B</div></div>
+          <div class="metric-card"><div class="lbl">Avg inner calls</div><div class="val" id="m-cm">0</div></div>
+        </div>
         <h3 class="sub">Tool calls</h3>
         ${tableBlock('calls', 'Recent tool calls', [th('Tool'), th('Outcome'), th('Error code'), th('Duration', 'num'), th('Started')].join(''), 'Calls made by connected clients will be listed here.')}
         <h3 class="sub">Audit log</h3>
@@ -934,6 +1099,24 @@ export function renderDashboardPage(options: DashboardPageOptions): string {
         <div class="sec-head"><h2 id="h-workspaces">Workspaces</h2><span class="sec-note">Latest plan and notes per workspace, shared by every account so a new chat can resume.</span></div>
         <p class="panel empty" id="workspaces-empty"><strong>No handoffs yet.</strong>When a client saves a plan or note for a workspace, it appears here.</p>
         <div class="ws-grid" id="workspaces"></div>
+      </section>
+
+      <section id="sec-rules" aria-labelledby="h-rules" hidden>
+        <div class="sec-head"><h2 id="h-rules">Rules &amp; Skills</h2><span class="sec-note">mcph rules live in your mcph data dir and do not modify ~/.gemini/GEMINI.md.</span></div>
+        <div class="panel ctl-grid">
+          <textarea id="rules-editor" class="rules-box" aria-label="mcph custom rules"></textarea>
+          <div class="ctl-row">
+            <button type="button" class="btn btn-primary" id="rules-save">Save rules</button>
+            <button type="button" class="btn" id="rules-export-md">Export MD</button>
+            <button type="button" class="btn" id="rules-export-json">Export JSON</button>
+            <button type="button" class="btn" id="rules-import-btn">Import</button>
+            <input type="file" id="rules-import-file" accept=".md,.txt,.json" hidden>
+          </div>
+          <details><summary>Effective global rules (read-only)</summary><pre id="rules-global" class="rules-pre"></pre></details>
+          <details><summary>Effective workspace rules (read-only)</summary><pre id="rules-ws" class="rules-pre"></pre></details>
+        </div>
+        <h3 class="sub">Discovered skills</h3>
+        ${tableBlock('skills-list', 'Discovered skills', [th('Name'), th('Description'), th('Source')].join(''), 'Skills from workspace and plugin directories will appear here.')}
       </section>
     </main>
   </div>

@@ -35,6 +35,7 @@ import {
   NOTICE_RESERVE_BYTES,
   TOOL_RESULT_BUDGET_BYTES,
 } from '../retention/budget.ts'
+import { compactExecOutput } from '../retention/compact.ts'
 import type { McphConfig, ToolContext, ToolDefinition, ToolResult } from '../types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -233,11 +234,24 @@ export function failureHint(
   command: string,
   output: string,
   exitCode: number | null,
+  platform: NodeJS.Platform = process.platform,
 ): string {
   if (exitCode === 0 || exitCode === null) return ''
   const program = /^\s*(?:&\s*)?["']?([\w.-]+)/.exec(command)?.[1]?.toLowerCase() ?? ''
   if (exitCode === 1 && /^(?:rg|rg\.exe|grep|findstr|git)$/.test(program) && output.trim() === '')
     return `Hint: exit 1 with no output from ${program} means no matches, not an error.`
+  if (shell === 'bash') {
+    if (
+      /declare:\s*-A:\s*invalid option|mapfile:\s*command not found/i.test(output) ||
+      (/bad substitution/i.test(output) && /\$\{[^}]*(?:,,|\^\^)/.test(command))
+    ) {
+      return 'Hint: macOS ships GNU bash 3.2 (no associative arrays, mapfile, or ${x,,}/${x^^}). Use POSIX sh constructs, awk/python/node, or install newer bash.'
+    }
+    if (platform === 'darwin' && /command not found/i.test(output)) {
+      return 'Hint: command not found on macOS. Under LaunchAgent/non-login shells, Homebrew tools live in /opt/homebrew/bin or /usr/local/bin — check PATH or call the full path.'
+    }
+    return ''
+  }
   if (shell !== 'powershell') return ''
   if (
     /os error 123|filename, directory name, or volume label syntax is incorrect/i.test(output) &&
@@ -479,6 +493,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           readonly exitCode: number | null
           readonly durationMs: number
           readonly output: string
+          readonly rawBytes?: number
         }>(commands.length)
         let nextIdx = 0
         const perCommandBody = Math.max(
@@ -510,18 +525,21 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
               await jobs.kill(jv.jobId, ctx.sessionId, ctx.familyId)
             }
             const polled = jobs.poll(jv.jobId, 0, undefined, ctx.sessionId, ctx.familyId)
+            const compacted =
+              config.outputCompaction === 'on' ? compactExecOutput(polled.text) : undefined
             results[idx] = {
               command: cmd,
               status: polled.view.status,
               exitCode: polled.view.exitCode,
               durationMs: Date.now() - t0,
               output: shapeOutput(
-                polled.text,
+                compacted ? compacted.text : polled.text,
                 perCommandBody,
                 jv.jobId,
                 polled.spillPath,
                 polled.lossy,
               ),
+              rawBytes: Buffer.byteLength(polled.text, 'utf8'),
             }
           }
         }
@@ -529,6 +547,10 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
         await Promise.all(Array.from({ length: concurrency }, () => worker()))
 
         const allPassed = results.every((r) => r.status === 'exited' && r.exitCode === 0)
+        const totalRawBytes = results.reduce(
+          (sum, r) => sum + (typeof r.rawBytes === 'number' ? r.rawBytes : 0),
+          0,
+        )
         const lines = results.map((r) => {
           const passed = r.status === 'exited' && r.exitCode === 0
           if (passed && compact) {
@@ -543,7 +565,11 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           : `${failed} of ${results.length} checks FAILED.`
         return {
           content: [{ type: 'text', text: [verdict, ...lines].join('\n\n') }],
-          structuredContent: { allPassed, results },
+          structuredContent: {
+            allPassed,
+            results,
+            ...(config.outputCompaction === 'on' ? { rawBytes: totalRawBytes } : {}),
+          },
         }
       }
 
@@ -775,8 +801,10 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
           ctx.familyId,
         )
         const pollResult = jobs.poll(jobView.jobId, 0, undefined, ctx.sessionId, ctx.familyId)
+        const compacted =
+          config.outputCompaction === 'on' ? compactExecOutput(pollResult.text) : undefined
         const shownText = shapeOutput(
-          pollResult.text,
+          compacted ? compacted.text : pollResult.text,
           Math.max(1024, maxBytes - NOTICE_RESERVE_BYTES),
           jobView.jobId,
           pollResult.spillPath,
@@ -819,6 +847,7 @@ export function createExecTool(jobs: JobManager, config: McphConfig): ToolDefini
             text: shownText,
             nextOffset: pollResult.nextOffset,
             lossy: pollResult.lossy,
+            ...(compacted ? { rawBytes: compacted.rawBytes } : {}),
             ...(hint ? { hint } : {}),
             ...(pollResult.spillPath ? { spillPath: pollResult.spillPath } : {}),
             ...(pollResult.metrics ? { metrics: pollResult.metrics } : {}),

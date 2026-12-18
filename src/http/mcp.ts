@@ -16,6 +16,7 @@ import {
   discoverSkills,
   formatSkillsInstructions,
   loadGlobalRules,
+  loadMcphRules,
   loadWorkspaceInstructions,
 } from '../skills/skills.ts'
 import { recentWorkLine } from '../tools/handoff.ts'
@@ -87,6 +88,11 @@ export class McpHandler {
   private inFlightByWs = new Map<string, Map<string, number>>()
   private overlaps = new Map<string, number[]>()
   private overlapNoteAt = new Map<string, number>()
+  private readonly sseStreams = new Set<ServerResponse>()
+  private readonly driftState = new Map<
+    string,
+    { streak: number; callsSinceNudge: number; nudged: boolean }
+  >()
 
   constructor(options: {
     readonly db: HarnessDb
@@ -109,6 +115,40 @@ export class McpHandler {
     this.now = options.now ?? Date.now
     this.scopes = new WorkspaceScopes({ db: options.db, config: options.config, now: this.now })
     void pruneShots(join(this.config.dataDir, 'shots')).catch(() => undefined)
+  }
+
+  /** Notify all open GET SSE streams that the enabled tool list changed. */
+  public notifyToolsListChanged(): void {
+    const payload = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`
+    for (const stream of this.sseStreams) {
+      if (!stream.writableEnded && !stream.destroyed) {
+        try {
+          stream.write(payload)
+        } catch {
+          this.sseStreams.delete(stream)
+        }
+      } else {
+        this.sseStreams.delete(stream)
+      }
+    }
+  }
+
+  private recordDriftNudge(sessionId: string, toolName: string): string {
+    if (this.config.driftNudges !== true) return ''
+    const state = this.driftState.get(sessionId) ?? { streak: 0, callsSinceNudge: 0, nudged: false }
+    if (toolName === 'code_query' || toolName === 'code_patch') {
+      state.streak++
+      state.callsSinceNudge++
+      this.driftState.set(sessionId, state)
+      if (state.streak >= 5 && (!state.nudged || state.callsSinceNudge >= 10)) {
+        state.nudged = true
+        state.callsSinceNudge = 0
+        return 'Tip: 5+ consecutive code_query/code_patch calls — batch multi-step reads/edits in one execute_code script to save turns.'
+      }
+      return ''
+    }
+    this.driftState.set(sessionId, { streak: 0, callsSinceNudge: 0, nudged: false })
+    return ''
   }
 
   /** Returns skills, re-discovering from disk when the cached snapshot is older than the TTL. */
@@ -419,12 +459,14 @@ export class McpHandler {
       })
       res.write(': keepalive\n\n')
 
+      this.sseStreams.add(res)
       const timer = setInterval(() => {
         res.write(': keepalive\n\n')
       }, 5000)
 
       req.on('close', () => {
         clearInterval(timer)
+        this.sseStreams.delete(res)
       })
       return
     }
@@ -488,11 +530,12 @@ export class McpHandler {
         ].join('\n')
         const repoGuidance = loadWorkspaceInstructions([cwd, process.cwd()], 2500)
         const globalRules = loadGlobalRules(undefined, GLOBAL_RULES_BUDGET)
+        const mcphRules = loadMcphRules(this.config.dataDir)
         const recentWork = recentWorkLine(this.db)
         const bypassLine = this.config.policyBypass?.length
           ? `\nPolicyBypass: ${this.config.policyBypass.join(', ')}`
           : ''
-        const hostInfo = `OS: ${osLabel()}\nDefaultCwd: ${cwd}\nRoots: ${this.config.roots.join(', ')}\nPolicyMode: ${this.config.policyMode}${bypassLine}\n\n${taskModePlaybook}${recentWork ? `\n${recentWork}` : ''}${repoGuidance ? `\n\n${repoGuidance}` : ''}${globalRules ? `\n\n${globalRules}` : ''}`
+        const hostInfo = `OS: ${osLabel()}\nDefaultCwd: ${cwd}\nRoots: ${this.config.roots.join(', ')}\nPolicyMode: ${this.config.policyMode}${bypassLine}\n\n${taskModePlaybook}${recentWork ? `\n${recentWork}` : ''}${repoGuidance ? `\n\n${repoGuidance}` : ''}${globalRules ? `\n\n${globalRules}` : ''}${mcphRules ? `\n\n[mcph rules]\n${mcphRules}` : ''}`
         const skillsCatalog = formatSkillsInstructions(this.currentSkills())
         const instructions = skillsCatalog ? `${hostInfo}\n\n${skillsCatalog}` : hostInfo
 
@@ -512,7 +555,7 @@ export class McpHandler {
             result: {
               protocolVersion,
               capabilities: {
-                tools: { listChanged: false },
+                tools: { listChanged: true },
               },
               serverInfo: { name: 'mcph', version: '1.0.0' },
               instructions,
@@ -696,7 +739,12 @@ export class McpHandler {
             })
             const note =
               wsKey && scope.workspace ? this.concurrencyNote(wsKey, scope.workspace) : ''
-            return note ? appendNote(withLinks, note) : withLinks
+            const driftNote = toolResult.isError
+              ? ''
+              : this.recordDriftNudge(workSessionId, String(toolName))
+            let out = note ? appendNote(withLinks, note) : withLinks
+            if (driftNote) out = appendNote(out, driftNote)
+            return out
           } catch (err) {
             return {
               content: [{ type: 'text', text: formatHarnessError(err) }],

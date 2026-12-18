@@ -744,6 +744,36 @@ const OP_FIELDS: Record<
 }
 
 /** Rejects fields the op does not accept (a silent ignore would run a wrong query) and missing required fields. */
+export function applyReadOnlySqliteGuards(sqliteDb: DatabaseSync): void {
+  if (typeof sqliteDb.setAuthorizer !== 'function' || !sqliteDb.limits) {
+    throw new HarnessError(
+      'code_query sql requires a newer Node.js with DatabaseSync setAuthorizer and limits support (Node 24.22+ or 26.7+).',
+      'INTERNAL',
+    )
+  }
+  sqliteDb.exec('PRAGMA query_only = ON;')
+  sqliteDb.limits.attach = 0
+  sqliteDb.setAuthorizer((action, arg1, arg2) => {
+    if (
+      action === sqliteConstants.SQLITE_SELECT ||
+      action === sqliteConstants.SQLITE_READ ||
+      action === sqliteConstants.SQLITE_FUNCTION ||
+      action === sqliteConstants.SQLITE_RECURSIVE
+    ) {
+      return sqliteConstants.SQLITE_OK
+    }
+    if (action === sqliteConstants.SQLITE_PRAGMA) {
+      if (
+        arg2 === null ||
+        (typeof arg1 === 'string' && SAFE_INTROSPECTION_PRAGMAS.has(arg1.toLowerCase()))
+      ) {
+        return sqliteConstants.SQLITE_OK
+      }
+    }
+    return sqliteConstants.SQLITE_DENY
+  })
+}
+
 function validateOpFields(opType: string, opDef: Record<string, unknown>): void {
   const spec = OP_FIELDS[opType]
   if (!spec) return
@@ -1327,27 +1357,7 @@ export function createCodeQueryTool(deps: CodeQueryDeps): ToolDefinition {
           let sqliteDb: DatabaseSync | undefined
           try {
             sqliteDb = new DatabaseSync(resolved, { readOnly: true })
-            sqliteDb.exec('PRAGMA query_only = ON;')
-            sqliteDb.limits.attach = 0
-            sqliteDb.setAuthorizer((action, arg1, arg2) => {
-              if (
-                action === sqliteConstants.SQLITE_SELECT ||
-                action === sqliteConstants.SQLITE_READ ||
-                action === sqliteConstants.SQLITE_FUNCTION ||
-                action === sqliteConstants.SQLITE_RECURSIVE
-              ) {
-                return sqliteConstants.SQLITE_OK
-              }
-              if (action === sqliteConstants.SQLITE_PRAGMA) {
-                if (
-                  arg2 === null ||
-                  (typeof arg1 === 'string' && SAFE_INTROSPECTION_PRAGMAS.has(arg1.toLowerCase()))
-                ) {
-                  return sqliteConstants.SQLITE_OK
-                }
-              }
-              return sqliteConstants.SQLITE_DENY
-            })
+            applyReadOnlySqliteGuards(sqliteDb)
             const collected: unknown[] = []
             let totalRows = 0
             let hasMore = false

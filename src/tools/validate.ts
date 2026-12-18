@@ -5,6 +5,22 @@
 import { HarnessError } from '../errors.ts'
 import type { JsonSchemaObject, JsonSchemaProperty } from '../types.ts'
 
+function editDistance(a: string, b: string): number {
+  const m = a.length
+  const n = b.length
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j)
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0] ?? 0
+    dp[0] = i
+    for (let j = 1; j <= n; j++) {
+      const cur = dp[j] ?? 0
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j] ?? 0, dp[j - 1] ?? 0)
+      prev = cur
+    }
+  }
+  return dp[n] ?? 0
+}
+
 function validateProperty(
   schema: JsonSchemaProperty | JsonSchemaObject,
   value: unknown,
@@ -22,7 +38,7 @@ function validateProperty(
     }
     if (schema.enum && !schema.enum.includes(value)) {
       throw new HarnessError(
-        `Value ${JSON.stringify(value)} at ${path} is not in allowed enum`,
+        `Value ${JSON.stringify(value)} at ${path} is not in allowed enum. Allowed values: ${schema.enum.join(', ')}`,
         'INVALID_ARGS',
       )
     }
@@ -117,9 +133,23 @@ function validateProperty(
 
     if (schema.additionalProperties === false) {
       const allowedKeys = new Set(Object.keys(props))
+      const allowedSorted = [...allowedKeys].sort()
       for (const k of Object.keys(obj)) {
         if (!allowedKeys.has(k)) {
-          throw new HarnessError(`Unknown property '${k}' at ${path}`, 'INVALID_ARGS')
+          let best: string | undefined
+          let bestDist = 3
+          for (const candidate of allowedSorted) {
+            const dist = editDistance(k, candidate)
+            if (dist < bestDist) {
+              bestDist = dist
+              best = candidate
+            }
+          }
+          const suggestion = best ? ` Did you mean '${best}'?` : ''
+          throw new HarnessError(
+            `Unknown property '${k}' at ${path}.${suggestion} Allowed properties: ${allowedSorted.join(', ')}`,
+            'INVALID_ARGS',
+          )
         }
       }
     }
